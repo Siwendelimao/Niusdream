@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import {
   aggregateMemberUsage,
   collectMemberUsageViews,
+  countMemberTurns,
   mergeViewsIntoMemberTotals,
   applyUsageViewToRecord,
   pickCurrentRow,
@@ -211,4 +212,23 @@ test('并入 memberTotals：账本里没有的成员保留 runs 残值，但标 
   assert.equal(totals.m9.usageStatus, 'none')
   assert.equal('hitRate' in totals.m9, false)     // 从没人算过的字段必须清掉
   assert.equal('cacheSignal' in totals.m9, false)
+})
+
+test('countMemberTurns：成员段轮数按 assistant 轮次去重（不是用户提问次数）', () => {
+  /* 成员会话的 user 消息全是注入（派单/通知），用 deriveUsageTotalsFromTranscript 那套恒算 0
+     —— 实测 m3 段3：321 条消息、turns=0、面板「次数」永远 —。这里钉住成员口径： */
+  const transcript = [
+    { role: 'user', content: [] },                                  // 派单（注入）
+    { role: 'assistant', _turnId: 't1', content: [] },
+    { role: 'assistant', _turnId: 't1', content: [] },   // 同一轮的第二条
+    { role: 'assistant', _turnId: 't2', content: [] },
+  ]
+  assert.equal(countMemberTurns(transcript), 2)     // 两轮（不是 3 条消息、也不是 0）
+  /* 老数据没有 _turnId：数带 usage 的 assistant 消息（pi 每轮只在轮末落一条） */
+  assert.equal(countMemberTurns([
+    { role: 'assistant', usage: { input: 1 } },
+    { role: 'assistant', usage: { input: 2 } },
+    { role: 'assistant', content: [] },
+  ]), 2)
+  assert.equal(countMemberTurns([]), 0)             // 没跑过 = 真 0（不是 —，也不是编一个 1）
 })

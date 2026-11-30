@@ -28,6 +28,8 @@ import { swallowed } from './swallowed.ts'
 /* ★f1b（P0-3）：run 终态判决的唯一口径（团队路径与分身路径共用同一个函数） */
 import { judgeRunOutcome } from './runVerdict.ts'
 import type { TeamDef, TeamMember } from './teamsStore.ts'
+/* ★1128：团队回归卡（老板定稿契约）的类型 —— 成功/失败/待定的唯一映射在 teamV2Delivery.ts */
+import type { TeamReturnReport } from './teamV2Delivery.ts'
 /* ★member-lifetime：成员用量**唯一口径**（纯聚合 + 唯一的字段映射）—— 
    广播帧与 `blackboard.read` 必须写同一套字段，所以映射函数也共用这一份。 */
 import { mergeViewsIntoMemberTotals, type MemberUsageTotalsView } from './memberUsageAggregate.ts'
@@ -1434,7 +1436,7 @@ export interface TeamCtx {
    *  结算异常仍走普通通知，不冒充已结算批次。
    *  ⚠️ 不设 = 走同步老行为？不 —— 不设就没有回程，派发结果会丢。所以这是**必需**能力，
    *     只是保留可选类型以便老测试壳编译。 */
-  notifyDone?: (text: string, meta?: { memberIds?: string[] } & ({ reason: 'team-summary'; batchId: string } | { reason?: never })) => void
+  notifyDone?: (text: string, meta?: ({ reason: 'team-summary'; batchId: string; memberIds: string[]; report?: TeamReturnReport } | { reason?: never; memberIds?: string[] })) => void
   /** ★1036-S37：**本会话全部 run 的全量快照**（= `session.subRuns` 按 callId 展开）。
    *  为什么需要：`sub_read` 原来只读黑板 `bb.runs`，而 `persistRuns()` 有 `slice(-60)` 上限
    *  ⇒ 20 个成员跑几轮，早期子任务被挤出窗口，主 agent 回看不到自己派过什么。

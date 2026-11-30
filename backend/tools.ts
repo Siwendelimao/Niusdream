@@ -100,6 +100,16 @@ function resolvePath(cwd: string, p: string): string {
   return path.isAbsolute(p) ? path.normalize(p) : path.resolve(cwd, p)
 }
 
+/** ★1128k（团队 V2 隔离第一层）：写路径守卫 —— 返回错误信息 = 拒绝，返回 null = 放行。
+ *
+ *  为什么需要：成员在独立工作树里干活，但 `fs_write` 收了绝对路径就直接用（`resolvePath`），
+ *  于是模型写 `D:/nis0924/docs/x.md` 会**绕过工作树直插项目根**；交付时 git 报
+ *  "already exists in working directory"（实测 #21/#22 两单因此 failed）。
+ *  这里只回答"这个绝对路径能不能写"，根从哪来由调用方（宿主）决定 —— 工具层不认识团队。
+ *  ⚠️ 它挡不住 `run_command` 里的绝对路径（那是命令内容，工具层不解析）——
+ *     所以这是"防手滑"的一层，不是唯一防线。 */
+export type WritePathGuard = (absPath: string) => string | null
+
 /* ★ 0924 修复（一个"名不符实"的真 bug）：函数叫 tail（取尾部），实现却是 slice(0, n)（**取头部**）——
    而命令输出的**结论 / 报错 / 测试结果都在末尾**，取头部等于"留下开头的噪声、丢掉最有价值的部分"。
    改为**首尾各留一段**：头部 35%（命令回显、进度）+ 尾部 65%（结论、报错），中间省略并注明省了多少字。
@@ -120,7 +130,15 @@ const WRITE_OP_RE = /(?:^|[\s&|;(])(?:>|>>|tee|cp|copy|xcopy|robocopy|mv|move|rm
 function commandMayWrite(command: string): boolean {
   const cmd = String(command || '')
   if (!cmd) return false
-  if (WRITE_OP_RE.test(cmd)) return true
+  /* ★1127b（实测定位）：**先把"丢弃型重定向"剥掉再判写**。
+     `> $null` / `> nul` / `> /dev/null` / `2>&1` 只是丢弃或合并输出，**不写任何文件**。
+     不剥的话，纯读命令（如 `chcp 65001 > $null; Get-ChildItem`）会被判成写操作
+     ⇒ 每条命令都拍一次全量快照。实测该工作区 5.9 万文件 / 4.6GB，一次快照把事件循环
+     堵 1.7~5 秒（与 fileHistory.ts:582 记录的 2808ms 尖峰同源），期间 RPC 全部排队、
+     WS 心跳超时，前端看到"后端断连"。
+     ⚠️ 只剥"目标是 null 设备/文件描述符"的重定向；`> somefile` 照旧算写。 */
+  const stripped = cmd.replace(/(?:>>?|\*>>?)\s*(?:\$null\b|nul\b|\/dev\/null\b|&\d\b)/gi, ' ')
+  if (WRITE_OP_RE.test(stripped)) return true
   /* 内联脚本里的写调用也算（node -e "fs.writeFileSync(...)" 这类） */
   if (/\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|copyFileSync|renameSync|unlinkSync|rmSync|mkdirSync)\b/.test(cmd)) return true
   if (/open\s*\([^)]*,\s*['"](?:w|a|wb|ab|x)['"]/.test(cmd)) return true
@@ -414,7 +432,7 @@ function enqueueFileWrite<T>(absPath: string, fn: () => Promise<T>): Promise<T> 
   return run
 }
 
-function buildWriteTool(cwd: string, actor: string = DEFAULT_ACTOR, sessionId?: string, lockCtx?: FileLockCtx): AgentTool<typeof writeParams, { path: string; bytes: number }> {
+function buildWriteTool(cwd: string, actor: string = DEFAULT_ACTOR, sessionId?: string, lockCtx?: FileLockCtx, writeGuard?: WritePathGuard): AgentTool<typeof writeParams, { path: string; bytes: number }> {
   return {
     name: 'fs_write',
     label: '写文件',
@@ -422,6 +440,8 @@ function buildWriteTool(cwd: string, actor: string = DEFAULT_ACTOR, sessionId?: 
     parameters: writeParams,
     async execute(_callId, params, _signal, onUpdate) {
       const full = resolvePath(cwd, params.path)
+      /* ★1128k：写路径守卫 —— 团队成员写绝对路径越出工作树时在这里被拒（而不是等交付时撞车） */
+      { const deny = writeGuard?.(full); if (deny) throw new Error(deny) }
       // 0923：同文件写串行（整段写入逻辑入队，前一个落盘才算完）
       return enqueueFileWrite(full, async () => {
       // 0911 反馈③：并行成员互斥——该文件被其他成员 run 持有时拒绝（防静默互覆）
@@ -469,7 +489,7 @@ const editParams = Type.Object({
 })
 
 
-function buildEditTool(cwd: string, actor: string = DEFAULT_ACTOR, sessionId?: string, lockCtx?: FileLockCtx): AgentTool<typeof editParams, { path: string; replacements: number; lines: number[] }> {
+function buildEditTool(cwd: string, actor: string = DEFAULT_ACTOR, sessionId?: string, lockCtx?: FileLockCtx, writeGuard?: WritePathGuard): AgentTool<typeof editParams, { path: string; replacements: number; lines: number[] }> {
   return {
     name: 'fs_edit',
     label: '精确替换',
@@ -477,6 +497,8 @@ function buildEditTool(cwd: string, actor: string = DEFAULT_ACTOR, sessionId?: s
     parameters: editParams,
     async execute(_callId, params, _signal, onUpdate) {
       const full = resolvePath(cwd, params.path)
+      /* ★1128k：写路径守卫（同 fs_write） */
+      { const deny = writeGuard?.(full); if (deny) throw new Error(deny) }
       // 0923：同文件写串行（读-校验-写整段入队，防并行 edit 读到旧内容互相覆盖）
       return enqueueFileWrite(full, async () => {
       let before: string
@@ -1151,7 +1173,12 @@ export function buildCheckRunTool(cwd: string, sessionId?: string): AgentTool<an
       return {
         content: [{ type: 'text', text }],
         /* details.ok 是**硬判据**：前端/验收流程/后续 check_run 汇总直接读它，不用再解析文本 */
-        details: { ok, exitCode: code, cmd: command, durationMs, readOnly, truncated, ...(intent ? { intent } : {}) },
+        /* ★1133（老板实测"提示词还是泄露"）：**额外给一份「只有命令输出」的尾巴**。
+           背景：自动验收（server.ts 的 maybeAutoVerify）要把"为什么失败"拼进下一轮消息头，
+           原来抓的是 `content[0].text` —— 那是**整份结构化报告**（退出码/命令/耗时/输出/结论）。
+           报告第一行不是 `[验收结果]`，注入剥离规则匹配不上就整段放弃 ⇒ 报告 + 后面所有注入块
+           全部漏进用户气泡（实测）。现在它改成读这个字段：只有命令真正的输出，剥离规则吃得掉。 */
+        details: { ok, exitCode: code, cmd: command, durationMs, readOnly, truncated, output: tailLines.join('\n'), ...(intent ? { intent } : {}) },
       }
     },
   }
@@ -1464,8 +1491,8 @@ export function buildBgTools(cwd: string, sessionId?: string): AgentTool<any>[] 
 import { applyExecutionModes } from './toolExecMode.ts'
 export { applyExecutionModes, createToolGate, SEQUENTIAL_TOOL_NAMES } from './toolExecMode.ts'
 
-export function buildSessionTools(cwd: string, actor: string = DEFAULT_ACTOR, sessionId?: string, lockCtx?: FileLockCtx, grepOpts?: GrepOpts): AgentTool<any>[] {
-  const list: AgentTool<any>[] = [buildReadTool(cwd), buildGrepTool(cwd, grepOpts), buildWriteTool(cwd, actor, sessionId, lockCtx), buildEditTool(cwd, actor, sessionId, lockCtx), buildCmdTool(cwd, actor, sessionId), ...buildBgTools(cwd, sessionId)]
+export function buildSessionTools(cwd: string, actor: string = DEFAULT_ACTOR, sessionId?: string, lockCtx?: FileLockCtx, grepOpts?: GrepOpts, writeGuard?: WritePathGuard): AgentTool<any>[] {
+  const list: AgentTool<any>[] = [buildReadTool(cwd), buildGrepTool(cwd, grepOpts), buildWriteTool(cwd, actor, sessionId, lockCtx, writeGuard), buildEditTool(cwd, actor, sessionId, lockCtx, writeGuard), buildCmdTool(cwd, actor, sessionId), ...buildBgTools(cwd, sessionId)]
   return applyExecutionModes(list)
 }
 

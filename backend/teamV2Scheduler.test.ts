@@ -118,7 +118,10 @@ test('missing start and thrown executor errors do not fabricate completion or re
     const scheduler = createTeamV2Scheduler(ledger, { readUserMessage, execute })
     await assert.rejects(scheduler.drain(), /without a start/)
     assert.throws(late, /late team start/)
-    await assert.rejects(scheduler.drain(), /transport ended/)
+    /* ★1129（真机修真配套）：一单失败**不再中止本趟领单** —— b 会在同一趟里接着跑
+       （同样报 transport ended、同样落 interrupted）；错误仍是"一次 drain 抛一个"（先到的那个）。
+       原来这里靠 fail-fast 让 b 留到第二趟才跑，那正是"一个人翻了、空闲成员全停摆"的病根。 */
+    assert.match(String(ledger.attempts(b.id).at(-1)?.evidence), /transport ended/, '同一趟里后一单仍要推进，且错误如实落账')
     assert.deepEqual(ledger.list().map(r => r.phase), ['interrupted', 'interrupted'])
     assert.equal(await scheduler.drain(), 0)
     assert.deepEqual(ledger.runningMembers(), [])
@@ -265,4 +268,152 @@ test('a submitted attempt is handed to autoVerify with its own request/attempt/a
     /* 没有判据时 verify 是 null —— 宿主会自己跳过（这张单停待验收等人） */
     assert.equal(seen[0].verify, null)
   } finally { f.close() }
+})
+
+/* ★1128（契约夹具）：**在飞期间才入队的单**必须在同一次 drain 调用里被跑掉。
+   ⚠️ 诚实标注：这条在修复前的代码里**也是绿的**（`drainOnce` 的 `nextQueued` 循环本来就会在
+   槽位空出来后继续领单）。所以它固定的是"唤醒不丢"的行为契约，**不是**"卡住"的回归证明 ——
+   真正被旧代码吞掉的是"drain 已决定收尾之后才到的唤醒"这个尾部窗口，夹具构造不出来，不谎称已覆盖。 */
+test('a wake that lands while a drain is in flight is not dropped', { timeout: 5000 }, async () => {
+  const f = fixture()
+  const ledger = f.ledger
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const visited: number[] = []
+  let drain: Promise<number> | undefined
+  try {
+    const scheduler = createTeamV2Scheduler(ledger, { readUserMessage, async execute(job, start) {
+      visited.push(job.request.id)
+      const agent = new Agent({ streamFn: () => {
+        const stream = new AssistantMessageEventStream()
+        void (async () => {
+          if (visited.length === 1) await release.promise
+          const message = { role: 'assistant' as const, content: [{ type: 'text' as const, text: 'fixture report' }], api: 'openai-completions' as const,
+            provider: 'test', model: 'fixture', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, timestamp: Date.now(), stopReason: 'stop' as const }
+          stream.push({ type: 'start', partial: message })
+          stream.push({ type: 'done', reason: 'stop', message })
+          stream.end()
+        })()
+        return stream
+      } })
+      const off = agent.subscribe(event => {
+        if (event.type !== 'agent_start') return
+        start()
+        if (visited.length === 1) started.resolve()
+      })
+      try {
+        await agent.prompt(job.request.quote)
+        return { kind: 'submitted' as const, artifact: `fixture:${job.attempt.id}` }
+      } finally { off() }
+    } })
+    const a = scheduler.receive(first)
+    ledger.assign(a.id, a.revision, 'jo')
+    drain = scheduler.drain()
+    await started.promise
+    /* 第一单还在飞的时候，新的需求到了并触发了调度（派工 / 成员交付 / 重派都会走这条路）。 */
+    const b = scheduler.receive(second)
+    ledger.assign(b.id, b.revision, 'lin')
+    assert.equal(await scheduler.drain(), 0, '在飞期间的调用本身没有可结算的单')
+    release.resolve()
+    assert.equal(await drain, 2, '两单都必须在同一次 drain 调用里结算')
+    assert.deepEqual(visited, [a.id, b.id])
+    assert.deepEqual(ledger.list().map(r => r.phase), ['submitted', 'submitted'])
+  } finally { release.resolve(); await drain?.catch(() => {}); f.close() }
+})
+
+/* ★1129 回归（真机 #2 实测）：批次 1 里一个成员的槽因围栏/执行器异常炸掉，
+   空闲成员必须仍能领到下一批的单 —— 旧实现一有槽抛错就停止领单，
+   导致"有人在跑 + 有人空闲"时，新派的需求单只能干等本批全部收尾（实测 #4/#5 排了 36 分钟）。 */
+test('a failing slot must not stop free members from picking up the next batch', { timeout: 8000 }, async () => {
+  const f = fixture()
+  const gates = new Map<number, { promise: Promise<void>; resolve: () => void }>()
+  const started = new Set<number>()
+  try {
+    const ledger = f.ledger
+    const a = ledger.receive(first), b = ledger.receive(second)
+    ledger.assign(a.id, a.revision, 'jo')
+    ledger.assign(b.id, b.revision, 'lin')
+
+    const scheduler = createTeamV2Scheduler(ledger, {
+      readUserMessage,
+      slots: 3,
+      async execute(job, start) {
+        start()
+        started.add(job.request.id)
+        let resolve!: () => void
+        const promise = new Promise<void>(r => { resolve = r })
+        gates.set(job.request.id, { promise, resolve })
+        await promise
+        /* Usage（b）这一单模拟"围栏没确认 / 执行器异常"：抛错 ⇒ 该槽落 interrupted 并向上抛。 */
+        if (job.request.id === b.id) throw new Error('fence not released (fixture)')
+        return { kind: 'submitted', artifact: `batch:${job.attempt.id}` }
+      },
+    })
+
+    const drain = scheduler.drain()
+    while (started.size < 2) await new Promise(r => setTimeout(r, 10))
+
+    /* 批次 1 还在跑时，主 agent 派下一批给**空闲成员** max（真实路径：dispatch → scheduleDrain）。 */
+    const third = ledger.receive({ ...first, partKey: 'third', title: 'Third', quote: '用量也不对' })
+    ledger.assign(third.id, third.revision, 'max')
+
+    /* 先让 b 的槽炸掉 —— 旧实现在这一步之后就不再领新单了。 */
+    gates.get(b.id)!.resolve()
+    const deadline = Date.now() + 3000
+    while (!started.has(third.id) && Date.now() < deadline) await new Promise(r => setTimeout(r, 10))
+    assert.ok(started.has(third.id), 'b 抛错后，空闲成员必须仍能领到下一批的单（否则批次 1 一翻就全队停摆）')
+
+    gates.get(a.id)!.resolve()
+    gates.get(third.id)!.resolve()
+    /* 错误仍然要如实抛出来（一次 drain 一个错误），但必须发生在在飞的槽都收尾之后。 */
+    await assert.rejects(drain, /fence not released/)
+    assert.equal(ledger.list().find(r => r.request.id === third.id)!.phase, 'submitted')
+    assert.equal(ledger.runningMembers().length, 0)
+  } finally { for (const g of gates.values()) g.resolve(); f.close() }
+})
+
+/* ★1129 回归（真机 #4/#5 干等 36 分钟）：在飞的 drain 阻塞在"等某个槽结束"上，
+   新派给**空闲成员**的单必须能把它叫醒 —— 旧实现只置了 drainAgain 就返回，
+   那一趟还卡在 race 里，谁都不会回去领单。 */
+test('a new request wakes the in-flight drain so a FREE member starts immediately', { timeout: 8000 }, async () => {
+  const f = fixture()
+  const gates = new Map<number, { promise: Promise<void>; resolve: () => void }>()
+  const started: number[] = []
+  let drain: Promise<number> | undefined
+  try {
+    const ledger = f.ledger
+    const a = ledger.receive(first)
+    ledger.assign(a.id, a.revision, 'jo')
+    const scheduler = createTeamV2Scheduler(ledger, {
+      readUserMessage,
+      slots: 3,
+      async execute(job, start) {
+        start()
+        started.push(job.request.id)
+        let resolve!: () => void
+        const promise = new Promise<void>(r => { resolve = r })
+        gates.set(job.request.id, { promise, resolve })
+        await promise
+        return { kind: 'submitted', artifact: `wake:${job.attempt.id}` }
+      },
+    })
+
+    drain = scheduler.drain()
+    while (started.length < 1) await new Promise(r => setTimeout(r, 10))
+
+    /* 第二单派给**空闲成员** lin（真机路径：team_v2_dispatch → scheduleDrain('dispatch')）。 */
+    const b = ledger.receive(second)
+    ledger.assign(b.id, b.revision, 'lin')
+    assert.equal(await scheduler.drain(), 0, '在飞期间的这次调用本身没有可结算的单')
+
+    /* ★关键断言：**不释放 a**，b 也必须开工 —— 否则"有人空闲也要等别人跑完"。 */
+    const deadline = Date.now() + 3000
+    while (started.length < 2 && Date.now() < deadline) await new Promise(r => setTimeout(r, 10))
+    assert.deepEqual(started, [a.id, b.id], '空闲成员必须被立刻叫醒开工，不许等现有槽自己结束')
+
+    gates.get(a.id)!.resolve(); gates.get(b.id)!.resolve()
+    assert.equal(await drain, 2)
+    assert.equal(ledger.runningMembers().length, 0)
+  } finally { for (const g of gates.values()) g.resolve(); await drain?.catch(() => {}); f.close() }
 })

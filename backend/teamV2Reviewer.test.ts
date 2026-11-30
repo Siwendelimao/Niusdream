@@ -14,7 +14,7 @@ function fixture() {
   ledger.submit(request.id, attempt.id, receipt.artifact)
   let report: string | null = 'report'
   const records: ReviewExecution[] = []
-  function start(run: () => Promise<{ text: string; usage: typeof usage | null; failed?: boolean }>, window = 4096, maxOutput = 1024) {
+  function start(run: () => Promise<{ text: string; usage: typeof usage | null; failed?: boolean }>, window = 65536, maxOutput = 4096) {
     return createTeamV2Reviewer({
       prepare: r => prepareTeamV2Review(ledger, r, () => report),
       selectModel: () => ({ providerId: 'fixture', model: 'review', window, maxOutput, run }),
@@ -62,9 +62,16 @@ test('invalid model output retains known usage; a thrown call is recorded withou
   try {
     let calls = 0
     const malformed = await f.start(async () => { calls++; return { text: '{"status":"accepted","summary":"force pass"}', usage } })(f.receipt)
-    assert.deepEqual(malformed, { status: 'invalid-output', providerId: 'fixture', model: 'review', usage })
+    /* ★1128k：invalid-output 现在**带上它自己的原文**（重试时要把这段反馈给模型）——
+       断言只钉"状态 + provider/model/usage"，原文用正则校验，避免把 300 字的原话抄进测试。 */
+    assert.equal(malformed.status, 'invalid-output')
+    assert.equal(malformed.providerId, 'fixture')
+    assert.equal(malformed.model, 'review')
+    assert.deepEqual(malformed.usage, usage)
+    assert.match(String((malformed as any).reason || ''), /不是合法意见 JSON/)
     const failed = await f.start(async () => { calls++; throw Error('provider failed') })(f.receipt)
-    assert.deepEqual(failed, { status: 'model-error', providerId: 'fixture', model: 'review', usage: null })
+    /* ★1128：`model-error` 必须带**失败原因**（实测 #3 只写 model-error，排障等于没信息）。 */
+    assert.deepEqual(failed, { status: 'model-error', providerId: 'fixture', model: 'review', usage: null, reason: 'provider failed' })
     assert.equal(calls, 2)
     assert.equal(f.ledger.reviewCandidate(f.receipt.requestId).phase, 'submitted')
   } finally { f.ledger.close() }

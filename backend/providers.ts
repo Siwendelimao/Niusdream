@@ -762,6 +762,11 @@ export function resolveModelEfforts(providerId: string, modelId: string): string
 /** 把请求挡钳到该模型可用挡：不在表内→按索引距离取最近（平距取更重挡，贴合"多思考"意图）；
  *  无可用挡（非推理模型）→ null（发送侧据此不发 reasoning_effort）。 */
 export function clampEffort(providerId: string, modelId: string, effort: string | null | undefined): string | null {
+  /* ★1128k（老板："关闭同步到后台模型/成员模型/对话"）：`off` = **显式关闭思考** ⇒ 返回 null，
+     发送侧据此**不传任何 reasoning 参数**。
+     不先拦这一句的话，'off' 会被下面当成"非法挡位"钳到 deep（中）——
+     用户点了"关"，实际变成"中等思考"，正好反着来（这是原来的真 bug）。 */
+  if (String(effort || '').trim() === 'off') return null
   const allowed = resolveModelEfforts(providerId, modelId)
   if (!allowed.length) return null
   const want = (EFFORT_LEVELS as readonly string[]).includes(effort || '') ? (effort as string) : 'deep'

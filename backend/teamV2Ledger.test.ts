@@ -3,11 +3,30 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { resolveTeamV2Intake } from './teamV2Intake.ts'
 import { openTeamV2Ledger } from './teamV2Ledger.ts'
 import { memberReportArtifact } from './teamV2Report.ts'
 
 const first = { messageId: 'user-msg-7', partKey: 'sidebar', title: 'Fix sidebar', quote: '左栏状态不对', acceptance: 'Reconnect restores the correct state' }
 const second = { ...first, partKey: 'usage', title: 'Fix usage', quote: '用量也不对' }
+
+/* ★1128（老板拍板「按实际操作的项目的目录来」）：派单时声明的**项目根**是这一批单的唯一事实 ——
+   成员沙箱、交付合并、验收判据都读它。没声明 = NULL（老账本语义：调用方按会话工作目录），
+   这里不替历史猜一个根，也不在读取时补默认值。 */
+test('the project root declared at dispatch is stored once and read back as the only root', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nis-team-v2-root-'))
+  const board = openTeamV2Ledger(join(dir, 'ledger.sqlite'))
+  try {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'nis-project-'))
+    const [declared] = board.receiveAndAssign(first.messageId, [{ ...first, memberId: 'jo' }], projectRoot)
+    assert.equal(board.rootOf(declared.request.id), projectRoot)
+    const [undeclared] = board.receiveAndAssign('user-msg-8', [{ ...second, messageId: 'user-msg-8', memberId: 'lin' }])
+    assert.equal(board.rootOf(undeclared.request.id), null)
+  } finally {
+    board.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
 
 test('intake, sidebar execution fact, versioned acceptance and restart on one ledger', () => {
   const root = mkdtempSync(join(tmpdir(), 'nis-team-v2-'))
@@ -316,4 +335,290 @@ test('the work panel page is newest-first and pages back towards older requests'
     assert.throws(() => board.page(0, 2), /Invalid team work page cursor/)
     assert.throws(() => board.page(1.5, 2), /Invalid team work page cursor/)
   } finally { board.close() }
+})
+
+/* ★1128（结构不变量，施工单任务 07）：**前置没有可执行判据 ⇒ 不许建依赖**。
+   理由不是洁癖：accepted 只有「人点通过」和「自动验收通过」两条路，后者要求前置有判据 ——
+   所以「没判据的前置 + 依赖它的后置」= 后置永久阻塞，而且没人知道为什么。
+   拒绝点只在 linkDependency（唯一写边口），receiveAndAssign 的 atomic 会让整批回滚。 */
+test('a dependency on a request without executable criteria is refused, and the batch rolls back', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nis-team-v2-deps-'))
+  const board = openTeamV2Ledger(join(dir, 'ledger.sqlite'))
+  try {
+    const verify = JSON.stringify({ files: [{ path: 'a.md', contains: 'x' }] })
+    const before = board.list().length
+    assert.throws(() => board.receiveAndAssign(first.messageId, [
+      { ...first, memberId: 'jo' },
+      { ...second, memberId: 'lin', after: 1 },
+    ]), /没有可执行判据/)
+    assert.equal(board.list().length, before, '整批回滚：一条 request 都不许留')
+    /* 前置补上判据之后，同样的依赖就成立。 */
+    const rows = board.receiveAndAssign(first.messageId, [
+      { ...first, memberId: 'jo', verify },
+      { ...second, memberId: 'lin', after: 1, verify },
+    ])
+    assert.equal(rows.length, 2)
+  } finally { board.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+/* ★1128（打回噪音的回归夹具）：打回 + 重派必须是**一个原子事实**。
+   旧写法 verify(false) 与 assign 分为两个事务，中间账本处于"这一批全部 stopped"
+   ⇒ settleBatch 认为批次终结 → 每次打回都结算并投递一张回归卡（实测 3 连打 = 3 张卡）。
+   rework 在一个事务里完成，提交时已是"新 attempt queued"，批次没有终结，不该有结算。 */
+test('rework is one atomic fact: a rejected attempt plus its replacement never settles the batch', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nis-team-v2-rework-'))
+  const board = openTeamV2Ledger(join(dir, 'ledger.sqlite'))
+  try {
+    const [row] = board.receiveAndAssign(first.messageId, [{ ...first, memberId: 'jo' }])
+    board.start(row.request.id, row.attempt.id)
+    board.submit(row.request.id, row.attempt.id, 'sha:1')
+    const next = board.rework(row.request.id, row.attempt.id, 'sha:1', 'first attempt did not pass', 'jo')
+    assert.equal(next.phase, 'queued', '打回必须立刻排出新尝试')
+    board.settleStages()   // 宿主在每次提交后跑的那一次（等同 onCommittedChange）
+    assert.equal(board.latestSettlementId(), 0, '批里有排队中的新尝试 ⇒ 批次没终结 ⇒ 不许结算')
+    /* 三次打回用完后判 rejected（不再重派）：这才是批次终结，必须有且只有一次结算。 */
+    let current = next
+    for (let i = 0; i < 2; i++) {
+      board.start(row.request.id, current.id)
+      board.submit(row.request.id, current.id, 'sha:' + (i + 2))
+      current = board.rework(row.request.id, current.id, 'sha:' + (i + 2), 'again failed', 'jo')
+    }
+    board.start(row.request.id, current.id)
+    board.submit(row.request.id, current.id, 'sha:4')
+    board.verify(row.request.id, current.id, 'sha:4', false, 'three rounds exhausted', 'delivery')
+    board.settleStages()
+    assert.equal(board.latestSettlementId(), 1, '真正终结时只结算一次')
+  } finally { board.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+/* ★1128（施工单 08）：**草稿不会自己跑**。只建 request，不建 attempt、不建 batch；
+   开工（startDrafts）才是第二个显式动作，batch 在那一刻才诞生。 */
+test('drafts never run by themselves; starting them is an explicit second action', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nis-team-v2-draft-'))
+  const board = openTeamV2Ledger(join(dir, 'ledger.sqlite'))
+  try {
+    const verify = { files: [{ path: 'a.md', contains: 'x' }] }
+    const drafts = board.planRequests([{ ...first, verify }, { ...second, verify }])
+    assert.equal(drafts.length, 2)
+    assert.equal(board.nextQueued(), undefined, '草稿不许被调度器领走')
+    assert.deepEqual(board.list().map(r => r.phase), ['received', 'received'])
+    /* 同一批重复登记：幂等，不重复建单。 */
+    const again = board.planRequests([{ ...first, verify }])
+    assert.equal(again[0].created, false)
+    assert.equal(again[0].request.id, drafts[0].request.id)
+    /* 开工：一次两条，带依赖。 */
+    const started = board.startDrafts(first.messageId, [
+      { requestId: drafts[0].request.id, memberId: 'jo' },
+      { requestId: drafts[1].request.id, memberId: 'lin', after: 1 },
+    ])
+    assert.equal(started.items.length, 2)
+    assert.equal(started.items[0].attempt.phase, 'queued')
+    assert.equal(board.nextQueued()?.attempt.id, started.items[0].attempt.id)
+    /* 已开工的不能重复开工。 */
+    assert.throws(() => board.startDrafts(first.messageId, [{ requestId: drafts[0].request.id, memberId: 'jo' }]), /已开工|已有执行记录/)
+  } finally { board.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+/* ★1128（施工单 09）：撤回是**账本事实**：草稿 → withdrawn；排队中 → cancelled；
+   运行中/待验收 → 拒绝（那种必须走 cancel，真停执行器）。 */
+test('withdraw is a ledger fact: draft becomes withdrawn, queued becomes cancelled, running is refused', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nis-team-v2-withdraw-'))
+  const board = openTeamV2Ledger(join(dir, 'ledger.sqlite'))
+  try {
+    /* ★1129c：判据必填 —— 草稿开工也要有判据，测试夹具跟着补一份最小判据。 */
+    const [draft] = board.planRequests([{ ...first, verify: { files: [{ path: 'a.md' }] } }])
+    const out = board.withdraw(draft.request.id, '不做了')
+    assert.equal(out.phase, 'withdrawn')
+    assert.equal(board.list()[0].phase, 'withdrawn')
+    assert.throws(() => board.startDrafts(first.messageId, [{ requestId: draft.request.id, memberId: 'jo' }]), /已撤回/)
+    /* 排队中的单：撤回 = cancelled（没有副作用），可以重新开工。 */
+    const rows = board.receiveAndAssign(first.messageId, [{ ...second, memberId: 'jo' }])
+    const queued = board.withdraw(rows[0].request.id, '改主意了')
+    assert.equal(queued.phase, 'cancelled')
+    assert.equal(board.list().find(r => r.request.id === rows[0].request.id)?.phase, 'cancelled')
+    /* 运行中：拒绝，并指向 cancel。 */
+    const again = board.receiveAndAssign('user-msg-11', [{ ...first, messageId: 'user-msg-11', memberId: 'lin' }])
+    board.start(again[0].request.id, again[0].attempt.id)
+    assert.throws(() => board.withdraw(again[0].request.id, '停'), /team_v2_cancel/)
+  } finally { board.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+/* ★1128（施工单 10）：**未开工前补充需求** = 现有三件事的组合（改版 + 撤回 + 开工），
+   不需要新机制：草稿没有 attempt，`reviseAcceptance` 本来就允许改；改完用新版本开工。 */
+test('a draft can be revised before it starts, then started with the new revision', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nis-team-v2-revise-draft-'))
+  const board = openTeamV2Ledger(join(dir, 'ledger.sqlite'))
+  try {
+    const [draft] = board.planRequests([{ ...first, verify: { files: [{ path: 'a.md' }] } }])
+    assert.equal(draft.request.revision, 1)
+    const revised = board.reviseAcceptance(draft.request.id, 1, '新的验收：至少 40 行', { messageId: first.messageId, quote: first.quote })
+    assert.equal(revised.revision, 2, '草稿改版 = revision + 1')
+    const history = board.revisionHistory(draft.request.id)
+    assert.ok(history.some(row => row.kind === 'revise'), '改版要留下 revise 行')
+    /* 用新版本开工：attempt 绑的是 revision 2。 */
+    const started = board.startDrafts(first.messageId, [{ requestId: draft.request.id, memberId: 'jo' }])
+    assert.equal(started.items[0].attempt.revision, 2)
+  } finally { board.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+/* ★1128d（找茬 2.1）：**真实派单入口的回归夹具**。
+   上一次事故：`resolveTeamV2Intake` 重构后把 `after/dependsOn` 丢掉，而 94 条测试全绿 ——
+   因为唯一相关的用例是直接调 ledger，没走真实入口。这条用例只测入口的**契约**：
+   用户在同一次派工里声明的先后顺序，必须原样出现在交给账本的 items 上；没声明就不许凭空造。 */
+test('intake keeps the declared after/dependsOn and never invents one', () => {
+  const sources = [{ id: 'msg-1', text: '先写甲，再写乙，乙要等甲做完' }]
+  const members = new Set(['jo', 'lin'])
+  const tasks = [
+    { quote: '先写甲', title: '甲', acceptance: '甲完成', memberId: 'jo' },
+    { quote: '再写乙', title: '乙', acceptance: '乙完成', memberId: 'lin', after: 1 },
+    { quote: '乙要等甲做完', title: '丙', acceptance: '丙完成', memberId: 'jo', dependsOn: 9 },
+  ]
+  const out = resolveTeamV2Intake(sources, tasks as any, members)
+  assert.equal(out.length, 3)
+  assert.equal((out[0] as any).after, undefined, '没声明就不许有 after')
+  assert.equal((out[0] as any).dependsOn, undefined, '没声明就不许有 dependsOn')
+  assert.equal((out[1] as any).after, 1, 'after 必须原样透传到账本入口')
+  assert.equal((out[2] as any).dependsOn, 9, 'dependsOn 必须原样透传')
+})
+
+/* ★1128d（找茬 2.2）：`rework()` 到底还有没有独立价值 —— 用反事实夹具说清楚。
+   第二棒把 `submitted` 从结算触发里摘掉之后，本单自身仍然必须原子化：
+   打回就是 `verify(false)` → attempt 变 `rejected`，而 **`rejected` 是终态**（会驱动结算）。
+   如果打回和重派分成两个事务，账本就会在"已 rejected、新 attempt 还没排"的瞬间结算一次，
+   重派完成后再结算一次 —— 一次打回发两张卡。rework 把两步放进同一个事务，提交时已是 queued。 */
+/* ★1128k（交接单 ④「未开工前改需求」）：撤回 + 改版 + 重派**必须是同一个事务** ——
+   分两步写，崩在中间就留下"已撤回、没重派"的空单；而且撤回本身是 cancelled 终态，
+   裸撤回会让批次结算一次（同 rework 那条反事实）。这里一并钉住"改需求不发卡"。 */
+test('before start: revising withdraws the queued attempt, bumps revision and requeues the same member (no settlement)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nis-team-v2-revise-before-'))
+  const board = openTeamV2Ledger(join(dir, 'ledger.sqlite'))
+  try {
+    const [row] = board.receiveAndAssign(first.messageId, [{ ...first, memberId: 'jo' }])
+    const source = { messageId: 'user-msg-9', quote: '改成必须支持分页' }
+    const out = board.reviseBeforeStart(row.request.id, '左栏重连后恢复状态，并支持分页', source)
+    assert.equal(out.replayed, false)
+    assert.equal(out.request.revision, 2)
+    assert.equal(out.request.acceptance, '左栏重连后恢复状态，并支持分页')
+    assert.ok(out.attempt, '重派后的 attempt 必须一起返回')
+    assert.equal(out.attempt!.revision, 2)
+    assert.equal(out.attempt!.memberId, 'jo', '按原成员重派')
+    assert.equal(out.attempt!.phase, 'queued')
+    /* 旧的那次排队已被撤回（不是"还挂着等开工"），历史里两次尝试都在。 */
+    assert.deepEqual(board.attempts(row.request.id).map(a => [a.revision, a.phase]), [[1, 'cancelled'], [2, 'queued']])
+    /* 版本历史留账本：initial + revise 两行，来源逐字保存。 */
+    assert.deepEqual(board.revisionHistory(row.request.id).map(r => [r.revision, r.kind, r.quote]), [[1, 'initial', first.quote], [2, 'revise', '改成必须支持分页']])
+    /* 改需求不是"这一批结束了"：不结算、不发回归卡。 */
+    board.settleStages()
+    assert.equal(board.latestSettlementId(), 0, '改需求不许结算')
+    /* 幂等：同一条用户消息同内容 ⇒ 重放，不再升版、不再重派。 */
+    const again = board.reviseBeforeStart(row.request.id, '左栏重连后恢复状态，并支持分页', source)
+    assert.equal(again.replayed, true)
+    assert.equal(again.request.revision, 2)
+    /* 开工之后不许用这条路（有副作用事实，必须走结算/追加要求）。 */
+    board.start(row.request.id, out.attempt!.id)
+    assert.throws(() => board.reviseBeforeStart(row.request.id, '再改一次', { messageId: 'user-msg-10', quote: '再改一次' }), /已经开工/)
+  } finally { board.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('draft: revising a never-assigned request only bumps the revision (nobody to requeue)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nis-team-v2-revise-draft-'))
+  const board = openTeamV2Ledger(join(dir, 'ledger.sqlite'))
+  try {
+    const draft = board.receive(first)
+    const out = board.reviseBeforeStart(draft.id, '草稿也能直接改', { messageId: 'user-msg-11', quote: '草稿也能直接改' })
+    assert.equal(out.request.revision, 2)
+    assert.equal(out.attempt, null, '草稿没有执行人，不虚构重派')
+    assert.deepEqual(board.attempts(draft.id), [])
+  } finally { board.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+/* ★1128k（老板："验收单这里要写清交付的是什么"）：**这一单到底交付了哪些文件**，
+   原来只写了一条 sessionLog（`[团队V2] #17 交付已应用到项目根：2 个文件（…）`）——
+   用户点开验收卡看不到产物清单，也无法复核"我拿到的是什么"。
+   交付是一次原子事实，必须落账本（单一来源），前端只渲染。 */
+test('delivery files are a ledger fact (single source), not just a log line', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nis-team-v2-delivery-'))
+  const board = openTeamV2Ledger(join(dir, 'ledger.sqlite'))
+  try {
+    const [row] = board.receiveAndAssign(first.messageId, [{ ...first, memberId: 'jo' }])
+    board.start(row.request.id, row.attempt.id)
+    board.submit(row.request.id, row.attempt.id, 'sha:a')
+    assert.deepEqual(board.deliveryOf(row.attempt.id), [], '还没交付 ⇒ 空数组（不是 null）')
+    board.noteDelivery(row.attempt.id, ['docs/a.md', 'backend/x.ts'])
+    assert.deepEqual(board.deliveryOf(row.attempt.id), ['docs/a.md', 'backend/x.ts'])
+    /* 同一单再次登记 = 覆盖（交付是"最终事实"，不累积重复项） */
+    board.noteDelivery(row.attempt.id, ['docs/a.md'])
+    assert.deepEqual(board.deliveryOf(row.attempt.id), ['docs/a.md'])
+    /* 非法入参一律拒绝：不许把非数组/空串写进账本 */
+    assert.throws(() => board.noteDelivery(row.attempt.id, [''] as any), /delivery/i)
+    assert.throws(() => board.noteDelivery(row.attempt.id, 'docs/a.md' as any), /delivery/i)
+  } finally { board.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('项目根围栏：基线只写一次，交付前的第二份指纹与越界清单可原样读回', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nis-team-v2-fence-'))
+  const board = openTeamV2Ledger(join(dir, 'ledger.sqlite'))
+  try {
+    const [row] = board.receiveAndAssign(first.messageId, [{ ...first, memberId: 'jo' }])
+    const attemptId = row.attempt.id
+    const base = 'a'.repeat(40), closed = 'b'.repeat(40)
+    assert.equal(board.rootFenceOf(attemptId), undefined, '没拍过就是 undefined，不假装"没变化"')
+    assert.equal(board.noteRootBase(attemptId, base), true)
+    assert.equal(board.noteRootBase(attemptId, closed), false, '基线是开工那一刻的样子，不许被后来的值覆盖')
+    assert.equal(board.rootFenceOf(attemptId)?.baseTree, base)
+    assert.equal(board.noteRootClose(attemptId, closed, [{ path: 'a.txt', status: 'modified' }]), true)
+    assert.equal(board.noteRootClose(attemptId, base, []), false, '第二次交付前的比对不覆盖第一次的事实')
+    const fence = board.rootFenceOf(attemptId)
+    assert.equal(fence?.closeTree, closed)
+    assert.deepEqual(fence?.breach, [{ path: 'a.txt', status: 'modified' }], '越界清单按事实读回')
+    assert.throws(() => board.noteRootBase(attemptId, 'not-a-tree'), /Invalid team root base tree/)
+    assert.throws(() => board.noteRootClose(attemptId, closed, [{ path: '', status: 'added' }]), /Invalid team root breach list/)
+  } finally { board.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a bare verify(false) settles the batch; rework keeps it unsettled', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nis-team-v2-rework-proof-'))
+  const board = openTeamV2Ledger(join(dir, 'ledger.sqlite'))
+  try {
+    /* 反事实：裸 verify(false) 之后立刻结算 —— 批次确实被结算了一次。 */
+    const [row] = board.receiveAndAssign(first.messageId, [{ ...first, memberId: 'jo' }])
+    board.start(row.request.id, row.attempt.id)
+    board.submit(row.request.id, row.attempt.id, 'sha:a')
+    board.verify(row.request.id, row.attempt.id, 'sha:a', false, 'did not pass', 'delivery')
+    board.settleStages()
+    assert.equal(board.latestSettlementId(), 1, '裸打回会结算（这就是它必须原子的原因）')
+    /* 对照：同一件事走 rework，批次不结算。 */
+    const dir2 = mkdtempSync(join(tmpdir(), 'nis-team-v2-rework-proof2-'))
+    const board2 = openTeamV2Ledger(join(dir2, 'ledger.sqlite'))
+    try {
+      const [r2] = board2.receiveAndAssign(first.messageId, [{ ...first, memberId: 'jo' }])
+      board2.start(r2.request.id, r2.attempt.id)
+      board2.submit(r2.request.id, r2.attempt.id, 'sha:b')
+      board2.rework(r2.request.id, r2.attempt.id, 'sha:b', 'did not pass', 'jo')
+      board2.settleStages()
+      assert.equal(board2.latestSettlementId(), 0, '走 rework 时批次没终结 ⇒ 不结算')
+    } finally { board2.close(); rmSync(dir2, { recursive: true, force: true }) }
+  } finally { board.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('围栏差集扣减：deliveriesBetween 只返回窗口内别的单交付过的文件', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nis-team-v2-fence-dedupe-'))
+  const board = openTeamV2Ledger(join(dir, 'ledger.sqlite'))
+  try {
+    const [a] = board.receiveAndAssign(first.messageId, [{ ...first, memberId: 'jo' }])
+    const [b] = board.receiveAndAssign('user-msg-9', [{ ...second, messageId: 'user-msg-9', memberId: 'lin' }])
+    board.start(a.request.id, a.attempt.id)
+    board.submit(a.request.id, a.attempt.id, 'sha:dedupe')
+    const windowStart = Date.now() - 1000
+    board.noteDelivery(a.attempt.id, ['docs/a.md', 'docs/b.md'])
+    const windowEnd = Date.now() + 1000
+
+    /* 别的单（b）在窗口内 ⇒ 能看到 a 交付的两个文件 */
+    assert.deepEqual(board.deliveriesBetween(windowStart, windowEnd, b.attempt.id).sort(), ['docs/a.md', 'docs/b.md'])
+    /* 排除自己 ⇒ 空（本单自己的产物不算"别人交付的"） */
+    assert.deepEqual(board.deliveriesBetween(windowStart, windowEnd, a.attempt.id), [])
+    /* 窗口完全在交付之后 ⇒ 空（不能拿很久以前别的单交付当减项） */
+    assert.deepEqual(board.deliveriesBetween(windowEnd + 5000, windowEnd + 9000, b.attempt.id), [])
+    assert.throws(() => board.deliveriesBetween(windowEnd, windowStart, b.attempt.id), /Invalid team delivery window/)
+  } finally { board.close(); rmSync(dir, { recursive: true, force: true }) }
 })

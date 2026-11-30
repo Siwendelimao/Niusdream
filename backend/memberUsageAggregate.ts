@@ -151,6 +151,30 @@ export function sessionToSegmentRow(s: SessionLike | null | undefined, parentSes
   }
 }
 
+/** ★1128：**成员会话的"轮数"= 该段跑过多少次**（不同 assistant 轮次个数）。
+ *
+ *  为什么必须有这一份独立实现（不是重复代码）：
+ *  · `deriveUsageTotalsFromTranscript` 的 `turns` 口径是"**用户提问了几次**"（只数真实用户消息、
+ *    排除系统注入）—— 那对主会话正确，但对成员会话**恒等于 0**：成员的 user 消息全是派单/通知这类
+ *    注入（`isInjectedUserMsg` 命中），于是一个跑了 300 多条消息的成员也会算出 0 轮
+ *    ⇒ 面板「次数」永远显示 `—`，`team_info` 的 runs 恒 0（实测 m3 段3：321 条消息 / turns=0）。
+ *  · 这两个是**不同的事实**（用户提问次数 ≠ 该段执行轮数），不能互相顶替，也不能互相兜底。
+ *
+ *  判据（结构事实，不猜）：优先数 `_turnId` 去重（同一轮的多条 assistant 消息共用一个 turnId）；
+ *  老数据没有 `_turnId` 时，退一步数"带 usage 的 assistant 消息"—— pi 每轮只在**轮末**落一条
+ *  带 usage 的消息，所以它就是轮数（这与 `turnMetas` 的写入时机同源）。 */
+export function countMemberTurns(messages: ReadonlyArray<any>): number {
+  const ids = new Set<string>()
+  let withUsage = 0
+  for (const m of messages || []) {
+    if (String(m?.role || '') !== 'assistant') continue
+    const tid = String((m as any)?._turnId || '')
+    if (tid) ids.add(tid)
+    else if (m?.usage) withUsage += 1
+  }
+  return ids.size > 0 ? ids.size : withUsage
+}
+
 /** 单成员聚合（输入是**已经按父会话过滤好**的该成员全部段） */
 export function aggregateMemberUsage(segs: readonly MemberUsageSegmentRow[]): MemberUsageTotalsView {
   /* 同一 sessionId 只算一次 —— 防"同一段被遍历两次"或调用方传了重复行导致双计。

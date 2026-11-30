@@ -210,22 +210,25 @@ test('only a stopped execution reports its batch; bookkeeping commits report not
     assert.equal(reported().length, 0, '开工只是让批次离开“已停止”，不结算')
     ledger.submit(row.request.id, row.attempt.id, 'artifact:event')
     await settle()
-    assert.deepEqual(reported(), [[batchId]], '提交（停止执行）才报告受影响批次')
-    assert.equal(ledger.settleStages([batchId]), 1)
+    /* ★1128c（复测 P0）：`submitted` 是中间态（自动验收还没出结论），不再驱动结算 ——
+       否则"成员交付一次"就发一张回归卡（实测一次派单被打回 3 次 = 3 张卡、主 agent 被叫 3 遍）。
+       只有真终态才报告受影响批次；"停在待验收等人"由验收分支显式结算（下面这行就是在模拟它）。 */
+    assert.deepEqual(reported(), [], '提交（中间态）不报告受影响批次')
+    assert.equal(ledger.settleStages([batchId]), 1, '显式结算（待验收等人）仍要出一次账')
     const settlementId = ledger.stageSettlements(0, 10).items[0].settlementId
     ledger.checkFile(row.request.id, row.attempt.id, 'artifact:event', () => ({ kind: 'file-sha256', relativePath: 'a.txt', expected: 'x', actual: 'x', bytes: 1, outcome: 'matched' }))
     await settle()
-    assert.equal(reported().length, 1, '文件核验不触发结算：' + JSON.stringify(events))
+    assert.equal(ledger.stageTotals().settlements, 1, '文件核验不触发结算：' + JSON.stringify(events))
     ledger.recordReview({ requestId: row.request.id, attemptId: row.attempt.id, artifact: 'artifact:event' }, null,
       { status: 'opinion', providerId: 'p', model: 'm', usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }, opinion: { status: 'supported', summary: 's' } })
     await settle()
-    assert.equal(reported().length, 1, 'C 记账不触发结算：' + JSON.stringify(events))
+    assert.equal(ledger.stageTotals().settlements, 1, 'C 记账不触发结算：' + JSON.stringify(events))
     ledger.verify(row.request.id, row.attempt.id, 'artifact:event', true, '人工验收')
     await settle()
-    assert.equal(reported().length, 1, 'submitted→accepted 不改变停止状态与尝试集合')
+    assert.equal(ledger.stageTotals().settlements, 1, 'submitted→accepted 不产生新结算（同一次尝试只结算一次）')
     ledger.markStageReportDelivered(settlementId, 'msg-delivered')
     await settle()
-    assert.equal(reported().length, 1, '投递记账不触发结算')
+    assert.equal(ledger.stageTotals().settlements, 1, '投递记账不触发结算')
   } finally { ledger.close() }
 })
 
@@ -271,9 +274,13 @@ test('settled history is filtered out before any batch work, so the sweep is one
     try {
       const raw = new DatabaseSync(file)
       raw.exec('BEGIN')
-      const batch = raw.prepare('INSERT INTO dispatch_batch VALUES (?, ?, 1)')
+      /* 列清单写死，不用裸 `VALUES` —— 裸写法依赖建表列序，账本加一列这个夹具就会挂掉
+         （★1128 加 failureClass、加 dispatch_batch.root 时各实测到一次）。 */
+      const batch = raw.prepare('INSERT INTO dispatch_batch (id, authorizingMessageId, dispatchedAt, root) VALUES (?, ?, 1, NULL)')
       const request = raw.prepare("INSERT INTO request (id,messageId,partKey,title,quote,acceptance,revision,batchId) VALUES (?, ?, 'one', 't','q','a', 1, ?)")
-      const attempt = raw.prepare("INSERT INTO attempt VALUES (?, ?, 1, 'm1', 'submitted', 'f', NULL, NULL)")
+      /* 列清单写死，不用裸 `VALUES` —— 裸写法依赖建表列序，账本加一列这个夹具就会以
+         "table attempt has 9 columns but 8 values were supplied" 挂掉（★1128 加 failureClass 时实测到）。 */
+      const attempt = raw.prepare("INSERT INTO attempt (id, requestId, revision, memberId, phase, artifact, evidence, settledAt) VALUES (?, ?, 1, 'm1', 'submitted', 'f', NULL, NULL)")
       const settlement = raw.prepare('INSERT INTO stage_settlement VALUES (?, ?, ?, 1)')
       const item = raw.prepare('INSERT INTO stage_item VALUES (?, ?, 1, ?)')
       const report = raw.prepare("INSERT INTO stage_report VALUES (?, ?, 'pending', NULL, 1)")

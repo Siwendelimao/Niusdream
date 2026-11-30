@@ -78,7 +78,10 @@ function pruneChangesBySession(changes: HistoryChange[], sessionId: string | und
    而 snapshotTree 是**全同步**的（readFileSync + sha256 + gzip 写盘），事件循环被堵死几分钟
    ⇒ 前端所有请求超时，用户看到的就是「说两句话后端又断了」（进程其实还活着）。
    `data/` 属于运行时数据、不是源码，本就该排除在"撤销/审查"语义之外。 */
-const SNAPSHOT_SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.next', '.nuxt', 'coverage', '__pycache__', '.venv', 'venv', 'target', '.zcode', 'data'])
+const SNAPSHOT_SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.next', '.nuxt', 'coverage', '__pycache__', '.venv', 'venv', 'target', '.zcode', 'data',
+  /* ★1128d（找茬 1.1）：团队 V2 的 attempt 工作树**不是用户工作区** —— 它是每单一份的完整项目副本
+     （还带 node_modules junction）。把它算进"这个目录的改动历史"既没有语义，也会让每次快照去扫几千个文件。 */
+  '.nis-attempts'])
 
 /* ★ 0924：**两道兜底闸门**（防「换个大工作区又踩同一个坑」）。
    树快照本就是"尽力而为"的兜底（只有 shell 重定向写入才需要它），
@@ -601,6 +604,13 @@ export async function snapshotTree(opts: { workDir: string; actor: string; sessi
         if (overBudget) return
         if (Date.now() - snapT0 > SNAPSHOT_BUDGET_MS) { overBudget = true; return }
         if (e.name === '.nis-history') continue
+        /* ★1128d（找茬 1.1）：**符号链接一律不跟随**。
+           病：`Dirent.isDirectory()` 对 junction 返回 false ⇒ 链接被当文件走 stat/readFile，
+           而 `SNAPSHOT_SKIP_DIRS` 的排除只写在"是目录"分支里 ⇒ `node_modules` 的 junction
+           其实没被拦住（实测：扫 11 个文件就吃掉 1500ms 预算）。
+           语义上也该这样：工作区快照是"这个目录里的内容"，链接指向的东西属于别处，
+           跟随它等于把同一份依赖算进每个工作区。 */
+        if (e.isSymbolicLink()) continue
         const full = path.join(dir, e.name)
         if (e.isDirectory()) {
           // 0910 磁盘治理：依赖/构建产物/版本库不进树快照

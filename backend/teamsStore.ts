@@ -29,6 +29,15 @@ function recordMemberRoster(team: { id: string; members: ReadonlyArray<{ id: str
   memberRosters.set(team.id, new Map(ids.map(id => [id, previous?.get(id) ?? {}])))
 }
 
+/** ★1128k（老板："C 也可以跟随会话，也可以使用独立模型，和成员一样"）：
+ *  验收模型（C）的模型配置 —— 与成员**同一套语义**（shared=跟随会话；independent=自己指定 modelId），
+ *  解析也走同一份实现（`resolveTeamMemberModel`），不另造规则。 */
+export interface TeamVerifierConfig {
+  modelMode: 'shared' | 'independent'
+  modelId?: string
+  effort?: string
+}
+
 export interface TeamMember {
   id: string
   type: 'preset'
@@ -63,6 +72,12 @@ export interface TeamDef {
   mainPreset: string
   mode: 'auto' | 'serial' | 'parallel'
   blackboard: boolean
+  /* ★1128k（老板："C 也可以跟随会话，也可以使用独立模型，和成员一样"）：
+     **验收模型（独立复验者 C）的模型配置**，形状与成员完全一致（modelMode/modelId/effort 同一套语义）。
+     · 缺省（没有这个字段）= shared，跟随当前会话模型（老行为，老团队零影响）
+     · independent = 用它自己的 modelId（要求该模型所在供应商已配 Key/base，否则如实 blocked，不静默回退）
+     解析只走 `resolveTeamMemberModel` 那一份实现，这里不另造规则。 */
+  verifier?: TeamVerifierConfig
   /** @deprecated ★tw8：`maxParallel` **已删除**（teamRuntime 一次都没读过它 —— 1104-H 后
    *  每名成员一条串行车道，"并行上限"就是成员数）。存量 team.json 里残留的这个字段由
    *  `migrateTeam` 静默剥掉：**忽略、不报错、不动成员**（老板已存的团队不能被读坏）。 */
@@ -101,8 +116,26 @@ function sanitizeId(name: string): string {
   return slug || 'team-' + Date.now().toString(36)
 }
 
+/** ★1128k：验收模型配置的语义归一（与成员同口径：effort 空值 = 没指定，不落空串）。
+ *  `'off'` = 用户**显式关闭思考**（老板 1128 晚："没法不配置档位吧，给推理档位做个关闭功能"）——
+ *  归一成"没有 effort"落盘：后端与 pi 的既有语义就是"没给 effort 就不开 reasoning"，
+ *  不另造一个假挡位。modelMode 不合法**原样透传**，交给 `validateTeam` 报错。 */
+function normalizeVerifier(input: any): any {
+  if (!input || typeof input !== 'object') return input
+  const out: any = { modelMode: input.modelMode }
+  const mid = String(input.modelId || '').trim()
+  if (mid) out.modelId = mid
+  else if (Object.prototype.hasOwnProperty.call(input, 'modelId')) out.modelId = ''
+  const rawEffort = String(input.effort ?? '').trim()
+  if (rawEffort && rawEffort !== 'off') {
+    const eff = normalizeEffort(rawEffort)
+    if (eff !== undefined) out.effort = eff
+  }
+  return out
+}
+
 /** 校验（含成员预设白名单：必须引用自定义预设）。返回错误信息，null=合法 */
-function validateTeam(t: any): string | null {
+export function validateTeam(t: any): string | null {
   if (!t || typeof t !== 'object') return 'team 必须是对象'
   if (typeof t.name !== 'string' || !t.name.trim()) return 'name 不能为空'
   if (t.mode !== undefined && !MODES.includes(t.mode)) return `mode 只能是 ${MODES.join('/')}`
@@ -112,6 +145,23 @@ function validateTeam(t: any): string | null {
     if (!mp.builtin) return `主 agent 预设必须是内置预设（当前团队指挥官为内置 team-lead）`
   }
   if (!Array.isArray(t.members)) return 'members 必须是数组'
+  /* ★1128k：验收模型配置的校验 —— 与成员**同一条规则**（independent 必须指定 modelId），
+     不做默认值、不静默改成 shared。缺省（没有这个字段）= shared。 */
+  if (t.verifier !== undefined) {
+    const v = t.verifier
+    if (!v || typeof v !== 'object') return 'verifier 必须是对象'
+    if (v.modelMode !== 'shared' && v.modelMode !== 'independent') return 'verifier.modelMode 只能是 shared/independent'
+    if (v.modelMode === 'independent' && !String(v.modelId || '').trim()) {
+      return '验收模型选择了独立模型，必须指定 modelId'
+    }
+    /* ★1128k：`off` 是合法的显式值（关闭思考），不是非法挡位 —— 校验自己也要认，
+       否则绕过 normalizeVerifier 直接保存时会被拒。 */
+    const vEffortRaw = String(v.effort ?? '').trim()
+    if (vEffortRaw && vEffortRaw !== 'off') {
+      const vEffort = normalizeEffort(vEffortRaw)
+      if (vEffort !== undefined && !EFFORTS.includes(vEffort)) return `验收模型的推理挡位不合法：${v.effort}（可用 off/${EFFORTS.join('/')}）`
+    }
+  }
   if (t.members.length < 1) return '至少需要 1 名成员'
   if (t.members.length > MAX_MEMBERS) return `成员最多 ${MAX_MEMBERS} 名（防 token 爆炸）`
   const memberIds = new Set<string>()
@@ -130,10 +180,11 @@ function validateTeam(t: any): string | null {
     /* ★t2（1104）：effort 空值语义归一 —— undefined / null / '' / 纯空白 都表示「未指定挡位」，
        **不进入白名单校验**。这是语义归一，不是放宽：空串本来就不代表任何挡位
        （前端历史行为是把 undefined 兜成 ''，才让"编辑过的团队第二次保存必被拒"）。
-       只归一空值 —— 非空值照样必须是合法挡位，**不叠默认值、不把非法值静默改成 deep**。 */
+       只归一空值 —— 非空值照样必须是合法挡位，**不叠默认值、不把非法值静默改成 deep**。
+       ★1128k：`off` 是合法值（显式关闭思考），与验收模型同一条规则。 */
     const memberEffort = normalizeEffort(m.effort)
-    if (memberEffort !== undefined && !EFFORTS.includes(memberEffort)) {
-      return `成员「${preset.name}」的推理挡位不合法：${m.effort}（可用 ${EFFORTS.join('/')}）`
+    if (memberEffort !== undefined && memberEffort !== 'off' && !EFFORTS.includes(memberEffort)) {
+      return `成员「${preset.name}」的推理挡位不合法：${m.effort}（可用 off/${EFFORTS.join('/')}）`
     }
     /* ★1036：`maxInstances` 校验已删 —— 机制取消（成员就是人，想要多个人就配多条成员）。
        存量字段由 `expandLegacyInstances` 在迁移时展开并丢弃。 */
@@ -325,6 +376,9 @@ export function saveTeam(input: any): { ok: true; team: TeamDef } | { ok: false;
     mode: MODES.includes(input?.mode) ? input.mode : 'auto',
     blackboard: input?.blackboard !== false,
     members: Array.isArray(input?.members) ? input.members : [],
+    /* ★1128k：验收模型配置必须跟着团队一起落盘 —— 原来这里是显式字段构造，前端传了也会被丢掉。
+       来件没带这个键 = 没提供（不继承旧值、不猜），与成员 effort 的"整表替换语义"同口径。 */
+    ...(input?.verifier !== undefined ? { verifier: normalizeVerifier(input.verifier) } : {}),
     createdAt: existing?.createdAt || Date.now(),
     /* ★1036：落盘即新模型 —— 前端不再发 maxInstances，这里也不接受"半旧"结构 */
     schemaVersion: TEAM_SCHEMA,

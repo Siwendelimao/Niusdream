@@ -1,4 +1,5 @@
 import type { StagePhase, StageStanding } from './teamV2Stage.ts'
+import type { ReviewExecution } from './teamV2Reviewer.ts'
 
 /** One settled attempt as the brief renders it. Facts only — the brief never invents a verdict. */
 export type StageBriefItem = { title: string; memberId: string; phase: StagePhase; recoveryChecked: boolean; autoVerified?: boolean; review?: { status: 'supported' | 'concerns' | 'insufficient'; summary: string } | null }
@@ -12,7 +13,99 @@ export type StageBriefInput = {
 export const STAGE_PHASE_LABEL: Record<StagePhase, string> = {
   queued: '排队中', running: '执行中', submitted: '已提交 · 待验收',
   accepted: '报告已通过', rejected: '报告被驳回', failed: '执行失败', interrupted: '中断',
+  /* ★1128：cancelled 一直漏在这张表里（类型上就报缺键）—— 阶段简报里被取消的项会显示成 undefined。
+     顺手补上：它就是"用户叫停"这一个事实。 */
+  cancelled: '已取消',
 }
+
+/* ── ★1128：团队回归卡的契约（老板定稿）─────────────────────────────────
+   前端**只渲染不推断**：成功/失败/待定的结论由后端按阶段映射给出（唯一映射 = 下面这个函数），
+   计数也由后端算好（okCount/failCount），前端不许再 aggregation 一遍。
+   映射规则（与 STAGE_PHASE_LABEL 同一批阶段，别另写一套）：
+     accepted            → success（报告已通过）
+     rejected / failed   → fail（失败第 N 次重做）
+     submitted / interrupted / cancelled → blocked（**没结论**：待验收 / 中断待核对 / 已停止，
+                                           具体是哪一种写在 reason 里，cancelled 另置 stopped=true）
+   为什么 submitted 不算 success：简报里那句话说得很清楚 —— 提交不等于验收通过（铁律：不编结论）。 */
+export type TeamReturnResult = 'success' | 'fail' | 'blocked'
+/** 复验意见在卡上的形态（★1129：批次结算时自动跑的那一次 C）。
+ *  · `status` 是复验者自己给的结论词（supported / concerns / insufficient），原样透传，不改写成"通过/驳回"；
+ *  · `hit` = 复验认为证据**命中**验收条件（= status 为 supported）；concerns / insufficient 都是没命中；
+ *  · `summary` 是复验者的一句话。
+ *  铁律：C 只出意见。硬判据（teamV2Verifier）仍是唯一的放行口，卡上有 hit=false 也照样不改相位。 */
+export type TeamReturnReview = { status: 'supported' | 'concerns' | 'insufficient'; summary: string; hit: boolean }
+export type TeamReturnMember = {
+  id: string
+  name: string
+  preset: string
+  requestId: number
+  title: string
+  result: TeamReturnResult
+  /** 这是该需求单的第几次执行（账本 attempt 计数；"失败第 N 次"就靠它） */
+  attempts: number
+  /** 已停止（用户取消）：true 时界面写「已停止并汇报」，不再算"还在跑" */
+  stopped: boolean
+  /** 只有"没结论/已停止"才给一句人话原因；不塞 evidence 原文（那是"自动打回…"气泡的来源） */
+  reason?: string
+  /** 自动复验意见。**没有记录就不出现这个字段**（不补默认值、不编"未复验"这类假结论）。 */
+  review?: TeamReturnReview
+  /** 复验自己失败时的**真实状态**（model-error / invalid-output / stale）——如实暴露，
+   *  既不冒充"复验通过"，也不阻断结算（★1129 验收第 ⑤ 条）。成功出意见时这个字段不出现。 */
+  reviewError?: string
+}
+export type TeamReturnReport = { okCount: number; failCount: number; members: TeamReturnMember[] }
+
+/** 阶段 → 卡上的一句话结论（唯一映射；见上面的规则说明） */
+export function stageReturnResult(phase: StagePhase): TeamReturnResult {
+  if (phase === 'accepted') return 'success'
+  if (phase === 'rejected' || phase === 'failed') return 'fail'
+  return 'blocked'
+}
+
+/** 没结论的阶段在卡上怎么写（blocked：说清是"等谁"还是"停在哪"，不编"成功/失败"） */
+export function stageBlockedReason(phase: StagePhase): string {
+  if (phase === 'submitted') return '待验收（提交不等于通过）'
+  if (phase === 'interrupted') return '中断，副作用待人工核对'
+  if (phase === 'cancelled') return '已停止并汇报'
+  return STAGE_PHASE_LABEL[phase]
+}
+
+/** ★1129（失败分流要被人看见）：**失败**单上的一句原因。
+ *
+ *  为什么必须有：judge 与 env 两类失败都**不再自动重试**，可卡上只写"失败"时，
+ *  人的第一反应是"等一下它还会再来一次"——那是错的，而且会让人白等（老板 ② 的
+ *  "转 needs-human 上报"就落在这句话上）。
+ *  delivery 返回 null：它照旧走 3 次自动打回，"失败第 N 次"这个计数本身已经说清了现状，
+ *  不需要再叠一句解释（也不许在这里编"还差几次"这种账本里没有的话）。
+ *  `failureClass` 是账本列（judge / env / delivery / null），不是从 evidence 文案里猜的。 */
+export function stageFailReason(failureClass: string | null | undefined): string | null {
+  if (failureClass === 'judge') return '判据自身非法，不返工——需人工修正判据后重派'
+  if (failureClass === 'env') return '供应商侧不可用，不返工也不计成员轮次——需人工决定（换供应商或稍后重派）'
+  return null
+}
+
+/** 复验执行记录 → 卡上那两个字段（**唯一映射**，别处不许再写一遍）。
+ *  · opinion        ⇒ review（status 原样 + hit = 是否 supported）
+ *  · stale / invalid-output / model-error ⇒ reviewError（复验自己没成事，如实说，不冒充意见）
+ *  · 没有记录（null）⇒ 空对象（卡上就不出现这两块，不编"未复验"）
+ *  ⚠️ 认不出的形状（status 不在那 4 个合法值里，典型是把整行 `{...row, result}` 误传进来）
+ *     也返回空对象：**脏输入不产出字段**，绝不让 `reviewError: undefined` 这种半成品流到界面上。 */
+export function reviewCardEntry(execution: ReviewExecution | null | undefined): { review?: TeamReturnReview; reviewError?: string } {
+  if (!execution) return {}
+  if (execution.status === 'opinion' && execution.opinion) {
+    return {
+      review: {
+        status: execution.opinion.status,
+        summary: execution.opinion.summary,
+        hit: execution.opinion.status === 'supported',
+      },
+    }
+  }
+  const status = String(execution.status || '')
+  if (status === 'model-error' || status === 'invalid-output' || status === 'stale') return { reviewError: status }
+  return {}
+}
+
 
 /** Items that still need a human decision, so the brief can say so instead of implying closure. */
 function pendingRecovery(items: ReadonlyArray<StageBriefItem>): StageBriefItem[] {

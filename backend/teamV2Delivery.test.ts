@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { openTeamV2Ledger } from './teamV2Ledger.ts'
-import { buildStageBrief, STAGE_PHASE_LABEL } from './teamV2Delivery.ts'
+import { buildStageBrief, STAGE_PHASE_LABEL, reviewCardEntry, stageReturnResult, stageBlockedReason, stageFailReason } from './teamV2Delivery.ts'
+import { memberReportArtifact } from './teamV2Report.ts'
 
 const task = (title: string, memberId: string) => ({ messageId: 'msg-' + title, partKey: 'task:' + title, title, quote: '需求：' + title, acceptance: '验收：' + title, memberId })
 
@@ -94,4 +95,85 @@ test('C opinion rides along in the brief but never changes the phase', () => {
   assert.match(brief.text, /改圆角（m1）：已提交 · 待验收/, '相位不能说成通过')
   assert.match(brief.text, /小结：2 项待验收/)
   assert.doesNotMatch(brief.text, /已通过/)
+})
+
+/* ★1129：回归卡上的复验意见 —— 映射只有 `reviewCardEntry` 一处，这里把它的边界钉死：
+   意见原样透传（不改写成通过/驳回）、"命中"只认 supported、复验自己失败就走 reviewError、
+   没有记录就什么都不给（不编"未复验"）。 */
+test('review entries on the return card carry the opinion as-is and never invent one', () => {
+  const opinion = (status: 'supported' | 'concerns' | 'insufficient', summary: string) =>
+    ({ providerId: 'p', model: 'm', usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0 }, status: 'opinion' as const, opinion: { status, summary } })
+
+  const supported = reviewCardEntry(opinion('supported', '代码里有 border-radius'))
+  assert.deepEqual(supported, { review: { status: 'supported', summary: '代码里有 border-radius', hit: true } })
+
+  /* 有疑虑 / 证据不足 ⇒ 没命中，但**仍然是有效意见**（不能降级成 error）。 */
+  for (const status of ['concerns', 'insufficient'] as const) {
+    const entry = reviewCardEntry(opinion(status, '只改了注释'))
+    assert.equal(entry.review?.status, status)
+    assert.equal(entry.review?.hit, false, `${status} 不该算命中`)
+    assert.equal(entry.reviewError, undefined, `${status} 是意见，不是失败`)
+  }
+
+  /* 复验自己没成事 ⇒ reviewError 是那个真实状态；绝不冒充"通过"，也不给空意见。 */
+  for (const status of ['model-error', 'invalid-output', 'stale'] as const) {
+    const entry = reviewCardEntry({ providerId: 'p', model: 'm', usage: null, status })
+    assert.deepEqual(entry, { reviewError: status })
+  }
+
+  /* 压根没有复验记录 ⇒ 两个字段都不出现（前端就不显示这一块，不编"未复验"）。 */
+  assert.deepEqual(reviewCardEntry(null), {})
+  assert.deepEqual(reviewCardEntry(undefined), {})
+})
+
+/* ★1129 回填：把「账本 review_execution 行 → 卡上字段」这条接线也钉住。
+   真机首跑就栽在这：calls=1（复验真跑了）但卡上没意见 —— 因为 `reviewExecutions()` 返回的是
+   `{...row, result: <解析后的 ReviewExecution>}`，意见在 `.result` 里，整行传进映射读不到 status。 */
+test('a recorded review row reaches the card through its parsed result, not the raw row', () => {
+  const ledger = openTeamV2Ledger(':memory:')
+  try {
+    const [job] = ledger.receiveAndAssign('msg-r', [task('复验接线', 'm1')])
+    ledger.start(job.request.id, job.attempt.id)
+    const report = '成员报告：已完成'
+    const artifact = memberReportArtifact('m1', 'turn-9', report)
+    ledger.submit(job.request.id, job.attempt.id, artifact, report)
+    const receipt = { requestId: job.request.id, attemptId: job.attempt.id, artifact }
+    ledger.recordReview(receipt, null, {
+      providerId: 'p', model: 'm', usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0 },
+      status: 'opinion', opinion: { status: 'supported', summary: '证据与验收条件一致' },
+    })
+    const rows = ledger.reviewExecutions(job.attempt.id) as any[]
+    assert.equal(rows.length, 1)
+    /* 整行直接传 ⇒ 读不到（就是真机那一跑的形态） */
+    assert.deepEqual(reviewCardEntry(rows[0]), {}, '整行传进映射不该得出结论（回归护栏）')
+    /* 取 .result ⇒ 拿到意见 */
+    assert.deepEqual(reviewCardEntry(rows[0].result), {
+      review: { status: 'supported', summary: '证据与验收条件一致', hit: true },
+    })
+  } finally { ledger.close() }
+})
+
+/* ★1129（②③ 要被人看见）：judge / env 两类失败都**不再自动重试** ——
+   卡上必须随 reason 说清为什么，否则用户会以为还会再来一次而白等。
+   delivery 不给 reason（"失败第 N 次"这个计数本身就说清了），success 也不给。 */
+test('judge and env failures carry a reason; delivery and success do not', () => {
+  assert.match(String(stageFailReason('judge')), /判据自身非法/)
+  assert.match(String(stageFailReason('judge')), /需人工修正判据/)
+  assert.match(String(stageFailReason('env')), /供应商侧不可用/)
+  assert.match(String(stageFailReason('env')), /不计成员轮次/)
+  assert.equal(stageFailReason('delivery'), null, 'delivery 照旧 3 次打回，不需要额外解释')
+  assert.equal(stageFailReason(null), null, '历史行（没有分类）不许编原因')
+  assert.equal(stageFailReason(undefined), null)
+  assert.equal(stageFailReason('weird'), null, '认不出的分类不猜')
+})
+
+/* 卡上的结论映射与"没结论的理由"是同一批阶段，别写两套：三者必须互相一致。 */
+test('card result and blocked reason agree with the stage labels', () => {
+  assert.equal(stageReturnResult('accepted'), 'success')
+  assert.equal(stageBlockedReason('submitted'), '待验收（提交不等于通过）')
+  assert.equal(stageReturnResult('cancelled'), 'blocked')
+  assert.equal(stageBlockedReason('cancelled'), '已停止并汇报')
+  for (const phase of Object.keys(STAGE_PHASE_LABEL) as Array<keyof typeof STAGE_PHASE_LABEL>) {
+    assert.ok(stageBlockedReason(phase).length > 0, `${phase} 必须有一句人话`)
+  }
 })

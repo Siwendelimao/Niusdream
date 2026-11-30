@@ -46,6 +46,33 @@ export function sameStamp(a: string, b: string): boolean {
   return Math.abs(x - y) < 2e7
 }
 
+/** ★1129i：读某进程的**命令行**（没有启动指纹时的次级身份）。
+ *  · `absent`  = 查无此 pid（进程已退出）
+ *  · `unknown` = 查询失败/被禁用（证不出身份，调用方不许动手）
+ *  · `found`   = 读到了原文（可能为空串，那也是事实：进程存在但命令行不可读） */
+export function procCmdlineOf(pid: number): { state: 'absent' } | { state: 'unknown' } | { state: 'found'; cmdline: string } {
+  if (PROBE_DISABLED) return { state: 'unknown' }
+  if (!Number.isInteger(pid) || pid <= 0) return { state: 'unknown' }
+  try {
+    const r = spawnSync(PS_EXE, ['-NoProfile', '-NonInteractive', '-Command',
+      `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($p) { [string]$p.CommandLine } else { '__NIS_ABSENT__' }`],
+      { encoding: 'utf8', windowsHide: true, timeout: 10000 })
+    if (r.error || r.status !== 0) return { state: 'unknown' }
+    const v = String(r.stdout || '').trim()
+    if (v === '__NIS_ABSENT__') return { state: 'absent' }
+    return { state: 'found', cmdline: v }
+  } catch { return { state: 'unknown' } }
+}
+
+/** 命令行比对口径：只压空白、去掉首尾（路径/参数本身大小写敏感，不做小写化）。 */
+export function sameCmdline(a: string, b: string): boolean {
+  const norm = (s: string) => String(s || '').trim().replace(/\s+/g, ' ')
+  const x = norm(a)
+  const y = norm(b)
+  if (!x || !y) return false
+  return x === y
+}
+
 /** 一次拿全机器进程表（pid|ppid|name|创建时间 FileTime），在调用方建树 —— 比逐层查询快得多 */
 export function snapshotProcesses(): { pid: number; ppid: number; name: string; start: string }[] {
   try {

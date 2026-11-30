@@ -12,7 +12,7 @@
  * 形态：**纯内存**注册表 —— 后端一退出，这些进程归 Windows 管；面板只回答"此刻还有谁在跑、是谁拉起的"。
  */
 import { spawnSync } from 'node:child_process'
-import { procStartStamp, sameStamp } from './procIdentity.ts'
+import { procStartStamp, sameStamp, procCmdlineOf, sameCmdline } from './procIdentity.ts'
 
 interface ProcOrigin {
   /** 拉起它的工具名：run_command / project_run_command / bg_start … */
@@ -36,8 +36,10 @@ export interface TrackedProc {
   /** 创建时间指纹（FileTime，CIM）—— 停止前校验身份，防 pid 复用误杀 */
   pidStart?: string
   name: string
-  /** 命令行摘要（≤240 字） */
+  /** 命令行摘要（≤240 字，面板显示用） */
   cmdline: string
+  /** ★1129i：**完整命令行原文**（不截断）—— 没有启动指纹时用它做次级身份核对。不用于展示。 */
+  cmdlineFull?: string
   cwd?: string
   startedAt: number
   status: 'running'
@@ -102,6 +104,7 @@ export function procRegister(pid: number, meta: { exe?: string; cmdline?: string
     pid: n,
     name: baseName(meta.exe || '') || 'process',
     cmdline: clip(String(meta.cmdline || '')),
+    cmdlineFull: String(meta.cmdline || ''),
     cwd: meta.cwd,
     startedAt: Date.now(),
     status: 'running',
@@ -114,6 +117,21 @@ export function procRegister(pid: number, meta: { exe?: string; cmdline?: string
   /* 指纹同步补一次（~150ms）：拿不到就不记 —— procKill 里"没有指纹"走宽松分支，见那里的守卫 */
   p.pidStart = procStartStamp(n) || undefined
   if (registrar) registrar(p, 'identified')
+  /* ★1129g（真机实测：成员自己起的 headless Edge 就是"无指纹"进程，残留后永远杀不掉 ⇒ 围栏卡死）：
+     进程刚 spawn 时 Windows 还没稳定（多进程应用尤其慢），同步查指纹常常拿到空。
+     这里**延迟再补一次**，补上就按同一行登记（fence 落库随 `identified` 更新）——
+     不是兜底：它补的是"这个进程的真实启动时间"这一个事实，补不到就仍然如实保持无指纹。 */
+  if (!p.pidStart) {
+    const t = setTimeout(() => {
+      const again = procStartStamp(n)
+      if (!again) return
+      const cur = procs.get(id)
+      if (!cur || cur.pid !== n) return   // 已经结束/被替换：不补
+      cur.pidStart = again
+      try { registrar?.(cur, 'identified') } catch { /* 登记失败不影响进程本身 */ }
+    }, 1500)
+    ;(t as any)?.unref?.()
+  }
   emit(p)
   return id
 }
@@ -130,6 +148,51 @@ export function procEndByPid(pid: number): void {
 /** 当前正在跑的（按启动时间升序 —— 与后台任务面板一致的"旧在上"口径） */
 export function procList(): TrackedProc[] {
   return [...procs.values()].sort((a, b) => a.startedAt - b.startedAt)
+}
+
+/** 身份核验通过后的**真正终止动作**（唯一实现）：taskkill 整棵树 + 清理登记。
+ *  失败如实返回（不吞、不假装成功）—— 调用方据此决定「放行」还是「留给人」。 */
+function terminate(pid: number): { ok: boolean; error?: string } {
+  const r = spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, timeout: 10000 })
+  if (r.error || r.status !== 0) {
+    return { ok: false, error: 'taskkill 失败：' + String(r.error?.message || (r.stderr || '').toString().trim().slice(0, 160) || `exit ${r.status}`) }
+  }
+  procEndByPid(pid)
+  return { ok: true }
+}
+
+/**
+ * ★1129（老板拍板"残留进程不要人来点"）：按 **pid + 创建时间指纹** 终止一个
+ * 「由 NIS 拉起、但内存登记表里已经没有」的进程 —— 后端重启过、只剩 `fence_pid` 的典型场景。
+ *
+ * 安全口径与 `procKill` 完全同一套（不是另一条路）：
+ *   · 查无此进程 ⇒ ok（它已经退出，没什么可杀的）
+ *   · pid 已被复用（指纹不同）⇒ ok（原进程已退；**绝不误杀**新占用该 pid 的进程）
+ *   · 指纹缺失 / 查询失败 ⇒ 拒绝（证不出身份就不动手，留给人工）
+ */
+export function procKillByPid(pid: number, expectedStamp: string | null, expectedCmdline?: string | null): { ok: boolean; error?: string } {
+  const n = Number(pid)
+  if (!Number.isFinite(n) || n <= 0) return { ok: false, error: '非法 pid' }
+  const now = procStartStamp(n)
+  if (now === null) return { ok: false, error: '进程身份查询失败（PowerShell 超时/异常），出于安全未执行' }
+  if (!now) return { ok: true }
+  if (expectedStamp) {
+    if (!sameStamp(expectedStamp, now)) return { ok: true }
+    return terminate(n)
+  }
+  /* ★1129i（真机 #29：残留进程因为"没有启动指纹"杀不掉 ⇒ 围栏卡死，只能等人）：
+     登记时进程刚 spawn，Windows 还查不到创建时间（多进程应用尤其慢），于是指纹一直是空。
+     这时用**命令行**做次级身份 —— 它是 spawn 时我们自己记下的原文事实，
+     "pid 被复用 + 命令行逐字相同"几乎不可能。
+     核不出来（查不到/不一致/没记）仍然拒绝：证不出身份就不动手，安全边界没动。 */
+  if (!expectedCmdline) return { ok: false, error: '缺少身份指纹与命令行，拒绝终止（防 pid 复用误杀）' }
+  const probe = procCmdlineOf(n)
+  if (probe.state === 'unknown') return { ok: false, error: '进程命令行查询失败，出于安全未执行' }
+  if (probe.state === 'absent') return { ok: true }
+  if (!sameCmdline(probe.cmdline, expectedCmdline)) {
+    return { ok: false, error: '命令行与登记不符，拒绝终止（防 pid 复用误杀）' }
+  }
+  return terminate(n)
 }
 
 /** 面板上的「停止」：先验身份，pid 被复用则拒绝 */
@@ -152,12 +215,7 @@ export function procKill(id: string): { ok: boolean; error?: string } {
   if (!sameStamp(p.pidStart, now)) {
     return { ok: false, error: 'pid 已被系统复用，出于安全未执行（不会去杀别的进程）' }
   }
-  const r = spawnSync('taskkill', ['/pid', String(p.pid), '/T', '/F'], { windowsHide: true, timeout: 10000 })
-  if (r.error || r.status !== 0) {
-    return { ok: false, error: 'taskkill 失败：' + String(r.error?.message || (r.stderr || '').toString().trim().slice(0, 160) || `exit ${r.status}`) }
-  }
-  procEndByPid(p.pid)
-  return { ok: true }
+  return terminate(p.pid)
 }
 
 

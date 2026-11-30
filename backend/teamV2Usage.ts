@@ -90,7 +90,12 @@ export function projectVerificationUsage(records: readonly VerificationRecord[])
  *     （同轮既协调又干了别的，也整轮算协调；这条口径比"按比例拆"诚实，因为 token 本来就是整轮一次的请求）。
  *   · usage 来源 = **每条 assistant 消息自带的 `usage`**（`message_end` 的权威值），
  *     不是拿会话累计值去估算 —— 累计值没法拆轮，估算就是编数。
- *   · 没调用过团队工具 / 消息上没有 usage ⇒ 如实返回 `no-records` 或 `unavailable`，不补 0 冒充。 */
+ *   · 没调用过团队工具 / 消息上没有 usage ⇒ 如实返回 `no-records` 或 `unavailable`，不补 0 冒充。
+ *   ⚠️ ★1128k（**实测恒 0 的真因**）：工具块只看 **`tool_use`**（`session.messages` 的形状）。
+ *     原来写的是 transcript 的 `toolCall`，两边形状不同 ⇒ 这个统计从来没数到过任何一次调用
+ *      （dev 会话实测 36 次 `team_v2_dispatch`，面板 coordination 却是 `no-records / calls:0`）。
+ *     这里**不做"两种都认"的兼容**：入参就是 messages，认错了形状应当由调用方改，不该在统计里猜。
+ */
 export function projectCoordinationUsage(messages: readonly any[]) {
   let turns = 0
   let calls = 0
@@ -102,7 +107,7 @@ export function projectCoordinationUsage(messages: readonly any[]) {
     if (m.role === 'user') { inCoordinationTurn = false; continue }
     if (m.role !== 'assistant') continue
     const blocks: any[] = Array.isArray(m.content) ? m.content : []
-    const toolCalls = blocks.filter(b => b && b.type === 'toolCall')
+    const toolCalls = blocks.filter(b => b && b.type === 'tool_use')
     const teamCalls = toolCalls.filter(b => String(b.name || '').startsWith('team_v2_'))
     if (teamCalls.length) {
       if (!inCoordinationTurn) { inCoordinationTurn = true; turns++ }
@@ -111,10 +116,15 @@ export function projectCoordinationUsage(messages: readonly any[]) {
     if (!inCoordinationTurn) continue
     const u = m.usage
     if (!u || typeof u !== 'object') continue
-    const output = Number(u.output ?? u.output_tokens ?? 0)
-    const cacheRead = Number(u.cacheRead ?? u.cache_read_tokens ?? 0)
-    const cacheWrite = Number(u.cacheWrite ?? u.cache_write_tokens ?? 0)
-    const prompt = Number(u.input ?? u.prompt_tokens ?? 0)
+    /* ★1128k（同批第二处形状错配）：messages 里的 usage 权威形状是
+       **`promptTokens / completionTokens / cacheReadTokens / cacheWriteTokens`**
+       （实测 dev 会话 40 条 100% 这个形状）。原来读的是 `input/output/cacheRead/cacheWrite`，
+       两边不匹配 ⇒ turns/calls 修好之后 token 桶仍然全 0（实测 known 全 0）。
+       这里**只认权威形状**、不做多形状回退：入参就是 messages，认错了应当改代码，不该在统计里猜。 */
+    const output = Number(u.completionTokens ?? 0)
+    const cacheRead = Number(u.cacheReadTokens ?? 0)
+    const cacheWrite = Number(u.cacheWriteTokens ?? 0)
+    const prompt = Number(u.promptTokens ?? 0)
     if (![output, cacheRead, cacheWrite, prompt].every(Number.isFinite)) continue
     /* 未命中 = prompt 里没被缓存吃掉的部分（与服务端其它口径一致：net = prompt - cacheRead） */
     bucket.uncached += Math.max(0, prompt - cacheRead)

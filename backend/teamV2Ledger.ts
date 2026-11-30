@@ -21,6 +21,9 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
         quote TEXT NOT NULL,
         acceptance TEXT NOT NULL,
         revision INTEGER NOT NULL DEFAULT 1,
+        /* ★1128k（老板）：这单涉及**界面外观**（圆角/颜色/布局这类）—— 机器只能核代码，
+           所以代码核过也只算"仅代码通过"，视觉要人目测。0/NULL = 不涉及。 */
+        needsVisualCheck INTEGER,
         UNIQUE(messageId, partKey)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS attempt (
@@ -77,7 +80,8 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
       CREATE TABLE IF NOT EXISTS dispatch_batch (
         id INTEGER PRIMARY KEY,
         authorizingMessageId TEXT NOT NULL,
-        dispatchedAt INTEGER NOT NULL
+        dispatchedAt INTEGER NOT NULL,
+        root TEXT
       ) STRICT;
       /* A settlement is an event: "this exact attempt set had stopped executing at this moment".
          It stores identity and time only; the batch's standing is derived from attempt rows. */
@@ -105,6 +109,40 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
         createdAt INTEGER NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS stage_item_by_settlement ON stage_item(settlementId, requestId);
+      /* ★1128k（老板拍板 A：「每批一条」）：**「这单只能等人验收」是一个事实，只能由一个地方写下** ——
+         就是决定它命运的那一步（autoVerifySubmission 的无判据 / 判据坏 / needs-human 分支）。
+         为什么不事后按 attempt.phase='submitted' 推断：提交到自动验收返回之间有时间窗，
+         判据正常的单马上会被自动判过或打回，那时"提醒"就是噪音。
+         notifiedAt = 已提醒时刻（NULL = 还没提醒）；"每批一条"靠它保证，不靠内存布尔。 */
+      CREATE TABLE IF NOT EXISTS awaiting_human (
+        attemptId INTEGER PRIMARY KEY REFERENCES attempt(id),
+        requestId INTEGER NOT NULL REFERENCES request(id),
+        reason TEXT NOT NULL,
+        since INTEGER NOT NULL,
+        notifiedAt INTEGER
+      ) STRICT;
+      /* ★1128k（老板："验收单要写清交付的是什么"）：**这一单交付了哪些文件**（JSON 数组，相对项目根）。
+         交付是原子事实，原来只写了一条 sessionLog ⇒ 验收卡看不到产物清单、用户无法复核拿到了什么。
+         唯一写入点 = 交付成功那一刻（noteDelivery）；读取方只渲染，不推断。 */
+      CREATE TABLE IF NOT EXISTS attempt_delivery (
+        attemptId INTEGER PRIMARY KEY REFERENCES attempt(id),
+        files TEXT NOT NULL,
+        at INTEGER NOT NULL
+      ) STRICT;
+      /* ★1128 攻坚②（shell 绕过隔离）：**开工 / 交付前各拍一份项目根的内容级指纹**（git tree 哈希）。
+         为什么落账本：越界写入是"事实"，必须能事后复核（谁在什么时候把项目根改成了什么）。
+         baseTree/baseAt = 开工那一刻；closeTree/closeAt = 交付前那一刻；
+         breach = 两者之间的真实变化（JSON 数组 [{path,status}]），只在有变化时写。
+         这里**不存处置决定**（恢复/判失败）：老板还没拍板，账本只记事实。 */
+      CREATE TABLE IF NOT EXISTS attempt_root_fence (
+        attemptId INTEGER PRIMARY KEY REFERENCES attempt(id),
+        baseTree TEXT NOT NULL,
+        baseAt INTEGER NOT NULL,
+        closeTree TEXT,
+        closeAt INTEGER,
+        breach TEXT,
+        breachedAt INTEGER
+      ) STRICT;
       /* 要求版本来源（阶段1·追加）：每次版本变更记一条，保存真实用户消息 id + 逐字来源 + 该版本要求文本。
          初始版本在收单时写一行（kind='initial'）；追加/改验收写 kind='revise'。
          原话（request.quote）不被覆盖，历史版本只增不改。 */
@@ -298,6 +336,41 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
     if (!attemptColumns.some(column => column.name === 'settledAt')) {
       db.exec('ALTER TABLE attempt ADD COLUMN settledAt INTEGER')
     }
+    /* ★1128（施工单 09）：撤回是**账本事实**，不是"面板上不显示"。草稿没有 attempt 可改相位，
+       所以撤回必须记在 request 自己身上；有 attempt 的单则走 attempt 的终态（cancelled）。
+       老库不迁移数据：新列 NULL = 没撤回。 */
+    if (!requestColumns.some(column => column.name === 'withdrawnAt')) {
+      db.exec('ALTER TABLE request ADD COLUMN withdrawnAt INTEGER')
+    }
+    /* ★1128k（老板）：这单涉及界面外观 ⇒ 代码核过也只算"仅代码通过"，视觉要人目测。老库留 NULL。 */
+    if (!requestColumns.some(column => column.name === 'needsVisualCheck')) {
+      db.exec('ALTER TABLE request ADD COLUMN needsVisualCheck INTEGER')
+    }
+    /* ★1129i（真机：#29 的残留进程因为"没有启动指纹"杀不掉 ⇒ 围栏卡死，只能等人）：
+       fence_pid 加一列**命令行**当次级身份。指纹是首选（pid + 创建时间唯一），
+       但进程刚 spawn 时 Windows 常查不到创建时间（多进程应用尤其慢），这时命令行是**我们自己记下的原文事实**，
+       "pid 复用 + 命令行逐字相同"几乎不可能 —— 拿它核对既安全又能自动清。老库留 NULL（历史行不受影响）。 */
+    {
+      const fencePidColumns = db.prepare('PRAGMA table_info(fence_pid)').all() as Array<{ name: string }>
+      if (!fencePidColumns.some(column => column.name === 'cmdline')) {
+        db.exec('ALTER TABLE fence_pid ADD COLUMN cmdline TEXT')
+      }
+    }
+    /* ★1128（老板拍板「按实际操作的项目的目录来」）：批次记下**派单时确定的项目根**。
+       一张单的沙箱、成员默认 cwd、交付合并目标、验收判据的解析根必须是**同一个根**
+       （git 的仓库根语义）；原来它们一个用会话目录、一个用沙箱，产物和判据对不上。
+       老库不迁移数据：新列留 NULL ⇒ 调用方按会话工作目录处理（既有行为），不猜历史。 */
+    const batchColumns = db.prepare('PRAGMA table_info(dispatch_batch)').all() as Array<{ name: string }>
+    if (!batchColumns.some(column => column.name === 'root')) {
+      db.exec('ALTER TABLE dispatch_batch ADD COLUMN root TEXT')
+    }
+    /* ★1128（老板拍板：失败要分流，别拿"再跑三次"当万能药）：这一单是**哪一类**失败。
+       取值 judge / env / delivery（判定在 `teamV2Failure`，这里只存事实）。
+       NULL = 不是分流判出来的失败（历史行、以及取消/中断这些另有语义的终态）——
+       老库同样不迁移数据：不把历史失败硬塞进某一类，也不伪造分类。 */
+    if (!attemptColumns.some(column => column.name === 'failureClass')) {
+      db.exec('ALTER TABLE attempt ADD COLUMN failureClass TEXT')
+    }
     /* "Has this attempt already been settled?" is the only question the restart sweep asks per
        work item, so it needs an index of its own on the existing stage_item rows. */
     db.exec('CREATE INDEX IF NOT EXISTS stage_item_by_attempt ON stage_item(attemptId)')
@@ -305,12 +378,21 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
     db.close()
     throw error
   }
-  type Request = { id: number; messageId: string; partKey: string; title: string; quote: string; acceptance: string; revision: number; verify?: string | null }
-  type Phase = 'queued' | 'running' | 'submitted' | 'accepted' | 'rejected' | 'failed' | 'interrupted'
-  type Attempt = { id: number; requestId: number; revision: number; memberId: string; phase: Phase; artifact: string | null; evidence: string | null; settledAt?: number | null }
+  type Request = { id: number; messageId: string; partKey: string; title: string; quote: string; acceptance: string; revision: number; verify?: string | null
+  /** ★1128k：1 = 这单涉及界面外观（代码核过也只算"仅代码通过"）；NULL = 不涉及。 */
+  needsVisualCheck?: number | null
+  /** ★1129（老板：需求单按批次分组）：这一单属于哪一批派工。NULL = 老账本/单条派发（前端归"未分批"）。 */
+  batchId?: number | null }
+  type Phase = 'queued' | 'running' | 'submitted' | 'accepted' | 'rejected' | 'failed' | 'interrupted' | 'cancelled'
+  /* ★1128c（复测 P0 真因）：**终态**的唯一口径 —— 结算触发、settledAt 落点两处共用一个源。
+     `submitted` 刻意不在其中：它是"成员刚交付、自动验收还没有结论"的中间态，
+     把它当成"停止执行"会让每一次交付都结算一张回归卡（一次派单被打回 3 次 ⇒ 3 张卡、主 agent 被叫 3 遍）。
+     真正"停在待验收等人"（没有可执行判据）由验收分支显式结算 —— 那种情况确实要通知人。 */
+  const SETTLED_PHASES: readonly Phase[] = ['accepted', 'rejected', 'failed', 'interrupted', 'cancelled']
+  type Attempt = { id: number; requestId: number; revision: number; memberId: string; phase: Phase; artifact: string | null; evidence: string | null; settledAt?: number | null; failureClass?: string | null }
   type StageBatchRow = { requestId: number; requestRevision: number; attemptId: number | null; attemptRevision: number | null; phase: StagePhase | null }
   type StageSettlementRow = { id: number; batchId: number; settledAt: number; authorizingMessageId: string; dispatchedAt: number; reportState: 'pending' | 'delivered'; deliveredMessageId: string | null; reportCreatedAt: number }
-  type StageItemRow = { requestId: number; revision: number; attemptId: number; phase: StagePhase; memberId: string; artifact: string | null; title: string; recoveryChecked: number }
+  type StageItemRow = { requestId: number; revision: number; attemptId: number; phase: StagePhase; memberId: string; artifact: string | null; title: string; recoveryChecked: number; failureClass: string | null }
   type StageReportRecord = { settlementId: number; state: 'pending' | 'delivered'; deliveredMessageId: string | null; createdAt: number }
   const get = db.prepare('SELECT * FROM request WHERE id = ?')
   const bySource = db.prepare('SELECT * FROM request WHERE messageId = ? AND partKey = ?')
@@ -326,17 +408,25 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
   const pageForSourceDesc = db.prepare('SELECT * FROM request WHERE messageId = ? AND id < ? ORDER BY id DESC LIMIT ?')
   const sources = db.prepare('SELECT DISTINCT messageId FROM request')
   const attempts = db.prepare('SELECT * FROM attempt WHERE requestId = ? ORDER BY id')
+  /* ★1129：需求单面板按批次分组 —— 区间/数量由**后端**算（前端不推断顺序），
+     而且是查该批次**全部**单号（不受当前页截断影响）。 */
+  const batchSummary = db.prepare(`SELECT r.batchId AS batchId, MIN(r.id) AS minId, MAX(r.id) AS maxId,
+      COUNT(*) AS count, b.dispatchedAt AS dispatchedAt
+    FROM request r LEFT JOIN dispatch_batch b ON b.id = r.batchId
+    WHERE r.batchId = ? GROUP BY r.batchId`)
   /* ★1124（老板拍板）：主 agent 判断"新任务跟这个成员上次做的有没有关联"要有依据 ——
      每个成员最近一单（requestId/attemptId/phase/title + 这张单累计跑过几轮）。
      `rounds` 就是它失败的次数依据：上一单 3 轮还没过 ⇒ 下次派单前该换段。 */
   const recentAttemptByMember = db.prepare(`
     SELECT a.memberId AS memberId, a.requestId AS requestId, a.id AS attemptId, a.phase AS phase,
            r.title AS title,
-           (SELECT COUNT(*) FROM attempt x WHERE x.requestId = a.requestId) AS rounds
+           /* ★1128：rounds = **该成员该负责任的尝试数** —— 供应商侧不可用（failureClass='env'）
+              不算成员跑坏了一轮，所以不进去。换段判据（"跑满 3 次"）读的就是这一列。 */
+           (SELECT COUNT(*) FROM attempt x WHERE x.requestId = a.requestId AND COALESCE(x.failureClass, '') <> 'env') AS rounds
     FROM attempt a JOIN request r ON r.id = a.requestId
     WHERE a.id = (SELECT MAX(y.id) FROM attempt y WHERE y.memberId = a.memberId)
     ORDER BY a.memberId`)
-  const insert = db.prepare('INSERT INTO request (messageId, partKey, title, quote, acceptance, verify) VALUES (?, ?, ?, ?, ?, ?) RETURNING *')
+  const insert = db.prepare('INSERT INTO request (messageId, partKey, title, quote, acceptance, verify, needsVisualCheck) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *')
   const enqueue = db.prepare("INSERT INTO attempt (requestId, revision, memberId, phase) VALUES (?, ?, ?, 'queued') RETURNING *")
   const revise = db.prepare('UPDATE request SET revision = revision + 1, acceptance = ? WHERE id = ? RETURNING *')
   const insertRevision = db.prepare('INSERT INTO request_revision (requestId, revision, messageId, quote, acceptance, kind, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
@@ -344,7 +434,8 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
   const revisionBySource = db.prepare("SELECT revision, messageId, quote, acceptance, kind, at FROM request_revision WHERE requestId = ? AND messageId = ? AND kind = 'revise'")
   /* ★1124：多一个 settledAt（终结时刻）—— 由调用方算好传进来，不用 SQL 里的 `CASE WHEN ? IN(...)`：
      node:sqlite 对那种表达式的参数绑定会报 `column index out of range`（实测踩过）。 */
-  const transition = db.prepare(`UPDATE attempt SET phase = ?, artifact = ?, evidence = ?, settledAt = COALESCE(?, settledAt)
+  const transition = db.prepare(`UPDATE attempt SET phase = ?, artifact = ?, evidence = ?, settledAt = COALESCE(?, settledAt),
+      failureClass = COALESCE(?, failureClass)
     WHERE id = ? AND requestId = ? AND revision = ? AND phase = ? RETURNING *`)
   /* ★1124：简报里要带「C 只出意见」的那一句 —— 取每条 attempt 最近一次复验结果。 */
   const latestReviewByAttempt = db.prepare('SELECT result FROM review_execution WHERE attemptId = ? ORDER BY id DESC LIMIT 1')
@@ -391,9 +482,9 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
     JOIN attempt a ON a.id = f.attemptId ORDER BY f.attemptId`)
   const fenceHoldFor = db.prepare('SELECT reason FROM fence_hold WHERE attemptId = ?')
   const deleteFenceHold = db.prepare('DELETE FROM fence_hold WHERE attemptId = ?')
-  const insertFencePid = db.prepare('INSERT OR REPLACE INTO fence_pid(attemptId, pid, startStamp) VALUES (?, ?, ?)')
+  const insertFencePid = db.prepare('INSERT OR REPLACE INTO fence_pid(attemptId, pid, startStamp, cmdline) VALUES (?, ?, ?, ?)')
   const deleteFencePids = db.prepare('DELETE FROM fence_pid WHERE attemptId = ?')
-  const fencePidRows = db.prepare('SELECT attemptId, pid, startStamp FROM fence_pid')
+  const fencePidRows = db.prepare('SELECT attemptId, pid, startStamp, cmdline FROM fence_pid')
   /* ★1124：启动意图（`spawn()` 之前落库） */
   const insertProcIntent = db.prepare('INSERT INTO proc_intent(attemptId, token, tool, at, pid) VALUES (?, ?, ?, ?, NULL)')
   const bindProcIntentPid = db.prepare('UPDATE proc_intent SET pid = ? WHERE token = ? AND attemptId = ? AND pid IS NULL')
@@ -418,7 +509,18 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
   const pendingReviews = db.prepare(`SELECT r.id, r.title FROM request r JOIN attempt a
     ON a.id = (SELECT id FROM attempt WHERE requestId = r.id ORDER BY id DESC LIMIT 1)
     WHERE a.phase = 'submitted' AND a.revision = r.revision ORDER BY r.id LIMIT 2`)
-  const insertBatch = db.prepare('INSERT INTO dispatch_batch (authorizingMessageId, dispatchedAt) VALUES (?, ?) RETURNING id')
+  /* ★1128k（实测 #33/#34 卡死的真因）：上面那条带 `LIMIT 2`，是给"让用户挑一单复验"的选择器用的。
+     自愈扫描拿它当"全部待验收"，于是一直只看最老两单，后面的永远轮不到 ⇒ 单子永久卡 submitted。
+     这里补一条**无上限**的只读查询，专给周期性自愈用（不改变选择器的既有语义）。 */
+  const allPendingReviews = db.prepare(`SELECT r.id AS id, a.id AS attemptId, a.artifact AS artifact FROM request r JOIN attempt a
+    ON a.id = (SELECT id FROM attempt WHERE requestId = r.id ORDER BY id DESC LIMIT 1)
+    WHERE a.phase = 'submitted' AND a.revision = r.revision ORDER BY r.id`)
+  const insertBatch = db.prepare('INSERT INTO dispatch_batch (authorizingMessageId, dispatchedAt, root) VALUES (?, ?, ?) RETURNING id')
+  const rootOfRequest = db.prepare(`SELECT b.root AS root FROM request r JOIN dispatch_batch b ON b.id = r.batchId WHERE r.id = ?`)
+  const withdrawOf = db.prepare('SELECT withdrawnAt FROM request WHERE id = ?')
+  const markWithdrawn = db.prepare('UPDATE request SET withdrawnAt = ? WHERE id = ? AND withdrawnAt IS NULL')
+  const allRoots = db.prepare(`SELECT DISTINCT root FROM dispatch_batch WHERE root IS NOT NULL AND root <> ''`)
+  const liveAttemptIds = db.prepare(`SELECT id FROM attempt WHERE phase IN ('queued','running','submitted','interrupted')`)
   const bindBatch = db.prepare('UPDATE request SET batchId = ? WHERE id = ? AND batchId IS NULL RETURNING id')
   const batchOfRequest = db.prepare('SELECT batchId FROM request WHERE id = ?')
   /* Batches worth a look, in one indexed statement: some work item stopped executing and its
@@ -444,6 +546,7 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
     JOIN stage_report r ON r.settlementId = s.id
     WHERE s.id > ? ORDER BY s.id LIMIT ?`)
   const settlementItems = db.prepare(`SELECT i.requestId, i.revision, i.attemptId, a.phase, a.memberId, a.artifact, rq.title,
+      a.failureClass,
       CASE WHEN rr.attemptId IS NULL THEN 0 ELSE 1 END AS recoveryChecked
     FROM stage_item i JOIN attempt a ON a.id = i.attemptId
     JOIN request rq ON rq.id = i.requestId
@@ -462,6 +565,26 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
     WHERE r.state = 'pending' AND s.id > ?
     ORDER BY s.id LIMIT ?`)
   const latestSettlement = db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM stage_settlement')
+  /* ★1128k：待验收提醒的账本三件套 —— 写事实 / 读未提醒 / 标记已提醒。 */
+  const insertAwaitingHuman = db.prepare(`INSERT INTO awaiting_human (attemptId, requestId, reason, since, notifiedAt)
+    VALUES (?, ?, ?, ?, NULL) ON CONFLICT(attemptId) DO NOTHING`)
+  const pendingAwaitingHuman = db.prepare(`SELECT h.attemptId, h.requestId, h.reason, h.since, r.title, a.memberId
+    FROM awaiting_human h JOIN request r ON r.id = h.requestId JOIN attempt a ON a.id = h.attemptId
+    WHERE h.notifiedAt IS NULL ORDER BY h.attemptId`)
+  const markAwaitingNotified = db.prepare('UPDATE awaiting_human SET notifiedAt = ? WHERE attemptId = ? AND notifiedAt IS NULL')
+  /* ★1128k：交付文件清单（一次交付一份，覆盖写 —— 同一单的交付是"最终事实"，不累积）。 */
+  const putDeliveryFiles = db.prepare(`INSERT INTO attempt_delivery (attemptId, files, at) VALUES (?, ?, ?)
+    ON CONFLICT(attemptId) DO UPDATE SET files = excluded.files, at = excluded.at`)
+  const deliveryOfAttempt = db.prepare('SELECT files FROM attempt_delivery WHERE attemptId = ?')
+  /* ★1129（审计②：多槽下围栏必然误报）：**这段时间里别的单交付过哪些文件** —— 围栏差集的合法减项。
+     依据只有一条：交付是账本事实（attempt_delivery.files + at），不靠猜、不靠文件名模式。 */
+  const deliveriesInWindow = db.prepare(`SELECT attemptId, files FROM attempt_delivery
+    WHERE attemptId <> ? AND at >= ? AND at <= ?`)
+  /* ★1128 攻坚②：项目根围栏三件套 —— 开工落基线 / 交付前落第二份+越界清单（只写一次）/ 读全貌。 */
+  const insertRootBase = db.prepare('INSERT INTO attempt_root_fence (attemptId, baseTree, baseAt) VALUES (?, ?, ?)')
+  const closeRootFence = db.prepare(`UPDATE attempt_root_fence SET closeTree = ?, closeAt = ?, breach = ?, breachedAt = ?
+    WHERE attemptId = ? AND closeTree IS NULL`)
+  const rootFenceRow = db.prepare('SELECT baseTree, baseAt, closeTree, closeAt, breach, breachedAt FROM attempt_root_fence WHERE attemptId = ?')
   const stageTotalsRow = db.prepare(`SELECT (SELECT COUNT(*) FROM stage_settlement) AS settlements,
       (SELECT COUNT(*) FROM stage_report WHERE state = 'pending') AS pendingReports,
       (SELECT COUNT(*) FROM stage_report WHERE state = 'delivered') AS deliveredReports`)
@@ -510,13 +633,19 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
     }
     return a
   }
-  function advance(a: Attempt, phase: Phase, artifact = a.artifact, evidence = a.evidence) {
-    const settledAt = (['accepted', 'rejected', 'failed', 'interrupted', 'cancelled'] as Phase[]).includes(phase) ? Date.now() : null
-    const row = transition.get(phase, artifact, evidence, settledAt, a.id, a.requestId, a.revision, a.phase) as Attempt | undefined
+  function advance(a: Attempt, phase: Phase, artifact = a.artifact, evidence = a.evidence, failureClass: string | null = null) {
+    const settledAt = SETTLED_PHASES.includes(phase) ? Date.now() : null
+    const row = transition.get(phase, artifact, evidence, settledAt, failureClass, a.id, a.requestId, a.revision, a.phase) as Attempt | undefined
     if (!row) throw new Error('Team attempt did not transition')
-    /* Only "stopped executing" moves a settlement condition. submitted→accepted, file checks and
-       reviewer bookkeeping all leave the attempt set's identity and stopping state untouched. */
-    if ((a.phase === 'queued' || a.phase === 'running') && phase !== 'queued' && phase !== 'running') {
+    /* ★1128c（复测 P0 真因）：**只有真终态**才动结算条件。
+       原来写作 "queued/running → 任何非运行相位"，于是 `running → submitted`（成员交付）
+       也算"停了"：每次交付都让宿主结算一次并投递一张回归卡 —— 一次派单被打回 3 次就发 3 张卡、
+       主 agent 被叫 3 遍（实测 stage_report 2/3/4 同属 batchId=2）。
+       现在结算只由 accepted / rejected / failed / interrupted / cancelled 驱动；
+       "没有可执行判据、停在待验收等人"由验收分支显式结算（它确实要通知人）。
+       submitted → 终态 的变化仍会标记（交付后验收结论落定），attemptKey 相同 ⇒ insertSettlement
+       的 UNIQUE(batchId, attemptKey) 保证同一次尝试只结算一次，不会重复发卡。 */
+    if ((a.phase === 'queued' || a.phase === 'running' || a.phase === 'submitted') && SETTLED_PHASES.includes(phase)) {
       const batchId = (batchOfRequest.get(a.requestId) as { batchId: number | null } | undefined)?.batchId
       if (typeof batchId === 'number') stoppedBatches.add(batchId)
     }
@@ -537,6 +666,10 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
         requestId: attempt.requestId, revision: attempt.revision, attemptId: attempt.attemptId, title: attempt.title,
         phase: attempt.phase, memberId: attempt.memberId, artifact: attempt.artifact,
         recoveryChecked: attempt.recoveryChecked === 1,
+        /* ★1129（失败分流要能被人看见）：这一单是哪一类失败 —— 账本事实原样带出。
+           judge（判据自身非法）/ env（供应商不可用）都会**不再自动重试**，
+           卡上必须说清"为什么失败"，否则用户看到"失败"会以为还会重来（②的 needs-human 上报就落在这里）。 */
+        failureClass: attempt.failureClass ?? null,
         /* ★1124：这条是**自动验收（硬判据）**过的吗（证据前缀由 autoVerifySubmission 写入）——
            简报要靠它区分"真读过产物"和"仅报告层面验收"，别把两种说成一回事。 */
         autoVerified: typeof attempt.evidence === 'string' && attempt.evidence.startsWith('自动验收（硬判据）'),
@@ -581,10 +714,14 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
     if (request.verify) { try { verify = JSON.parse(request.verify) } catch { verify = null } }
     /* ★1124：验收流水 = 这一单每一次尝试的相位/时间/依据（上限 20 条，够看历史又不拖垮面板）。 */
     const attemptRows = (attempts.all(request.id) as Attempt[]).slice(-20)
-    return { request, phase: attempt?.phase ?? 'received', attempt, fileCheck, verify, attempts: attemptRows, revisions: revisionsOf.all(request.id), blockedReason: dependencyBlocked(request.id) }
+    /* ★1128（施工单 09）：撤回是账本事实 —— 没有 attempt 的草稿靠 `withdrawnAt` 表达，不是"面板上藏起来"。 */
+    const phase = attempt?.phase ?? ((request as any).withdrawnAt ? 'withdrawn' : 'received') as any
+    return { request, phase, attempt, fileCheck, verify, attempts: attemptRows, revisions: revisionsOf.all(request.id), blockedReason: dependencyBlocked(request.id) }
   }
   function receive(input: Omit<Request, 'id' | 'revision'>, dispatch = false): { request: Request; created: boolean } {
-    const fields = [required(input.messageId, 200), required(input.partKey, 120), required(input.title, 240), required(input.quote, 20_000), required(input.acceptance, 8_000), input.verify ? JSON.stringify(input.verify) : null] as const
+    const fields = [required(input.messageId, 200), required(input.partKey, 120), required(input.title, 240), required(input.quote, 20_000), required(input.acceptance, 8_000), input.verify ? JSON.stringify(input.verify) : null,
+      /* ★1128k：只有显式声明 true 才落 1；没声明 = NULL（不涉及界面外观），不替调用方猜。 */
+      (input as any).needsVisualCheck === true || (input as any).needsVisualCheck === 1 ? 1 : null] as const
     const existing = (bySource.get(fields[0], fields[1]) ??
       (dispatch ? priorIntake.get(fields[0], fields[2], fields[3]) : undefined)) as Request | undefined
     if (!existing) {
@@ -628,6 +765,13 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
   function linkDependency(requestId: number, dependsOn: number): { requestId: number; dependsOn: number; created: boolean } {
     req(requestId); req(dependsOn)
     if (requestId === dependsOn) throw new Error('V2 request cannot depend on itself')
+    /* ★1128（结构不变量）：`accepted` 只有两条路 —— 人点通过，或自动验收通过；后者要求前置**有可执行判据**。
+       "前置没判据 + 后置依赖它" ＝ 后置永久阻塞，而且没人知道为什么（request_dependency 现在全库 0 行，
+       属"还没踩到"，不是"不会踩"）。所以在**建边这一刻**就拒绝，不留一个注定卡死的队列。 */
+    const dep = req(dependsOn)
+    if (!dep.verify) {
+      throw new Error(`前置需求 #${dep.id} 没有可执行判据：它永远不会自动验收通过，后置会被永久阻塞。请先给前置补 verify 再建依赖`)
+    }
     const already = (depsOf.all(requestId) as Array<{ dependsOn: number }>).some(row => row.dependsOn === dependsOn)
     if (already) return { requestId, dependsOn, created: false }
     /* 成环检测：从 dependsOn 出发能否走回 requestId */
@@ -653,8 +797,11 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
      *  任何一项引用无效（越界 / 单号不存在 / 自依赖 / 成环）⇒ 整个 atomic 回滚：需求、attempt、边全不落。
      *  边在 enqueue 之前写好，所以这批需求**从提交那一刻起**就不可能被 nextQueued 抢跑；
      *  `start()` 还会按前置的**当前版本**再核一次（改版后重新阻塞）。 */
-    receiveAndAssign(authorizingMessageId: string, input: Array<Omit<Request, 'id' | 'revision'> & { memberId: string; after?: number; dependsOn?: number }>) {
+    receiveAndAssign(authorizingMessageId: string, input: Array<Omit<Request, 'id' | 'revision'> & { memberId: string; after?: number; dependsOn?: number }>, root?: string) {
       const authorization = required(authorizingMessageId, 200)
+      /* 项目根在**派单这一事务里**落库（不是每单各写一份）：同一批单共享同一个操作目录，
+         沙箱/合并/验收都读它 —— 一个事实，一个源。空 ⇒ NULL（老库语义：调用方按会话工作目录）。 */
+      const rootDir = typeof root === 'string' && root.trim() ? root.trim() : null
       return atomic(() => {
         const resolved = input.map(item => ({ item, ...receive(item, true) }))
         for (const { item, request } of resolved) {
@@ -668,7 +815,7 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
         const fresh = resolved.filter(row => row.created)
         /* No batch row for a replay: a repeat dispatch that creates nothing must not leave a
            batch behind that would later settle with no work of its own. */
-        const batch = fresh.length ? insertBatch.get(authorization, Date.now()) as { id: number } : undefined
+        const batch = fresh.length ? insertBatch.get(authorization, Date.now(), rootDir) as { id: number } : undefined
         for (const row of fresh) {
           if (!batch || !bindBatch.get(batch.id, row.request.id)) throw new Error('Team dispatch batch did not bind its new request')
         }
@@ -678,6 +825,95 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
           const attempt = enqueue.get(request.id, request.revision, required(item.memberId, 200)) as Attempt
           return { request, attempt, created: true }
         })
+      })
+    },
+    /** ★1128d（找茬 2.3）：**老账本一次性回填项目根**。
+        阶段之前派单没有 root 字段，运行期一直靠 `ledger.rootOf(id) || parent.workDir` 兜着 ——
+        那是运行时回落：同一条单"在哪干活"会随会话工作目录漂移，而不是一条账本事实。
+        这里用**当时唯一可证的根**（会话工作目录）把它们补上；补不上的继续 NULL，
+        执行器会如实报错（暴露缺失，不再静默换一个目录）。 */
+    backfillDispatchRoot(root: string): number {
+      const r = String(root || '').trim()
+      if (!r) return 0
+      return atomic(() => {
+        const res = db.prepare(`UPDATE dispatch_batch SET root = ? WHERE root IS NULL OR root = ''`).run(r)
+        return Number((res as any).changes || 0)
+      })
+    },
+    /** ★1129（老板："静态 20 分钟 → 自动唤醒主 agent 派人"）：**待派发的草稿**。
+     *  口径是账本事实：有 request、**没有任何 attempt**（草稿不开工的结构保证就是"没 attempt"）、也没撤回。
+     *  这是自动唤醒的唯一触发依据 —— 系统不猜"用户还想不想做"，只看链条上有没有放行的活。 */
+    drafts() {
+      return db.prepare(`SELECT r.* FROM request r
+        WHERE r.withdrawnAt IS NULL
+          AND NOT EXISTS (SELECT 1 FROM attempt a WHERE a.requestId = r.id)
+        ORDER BY r.id`).all() as Request[]
+    },
+    /** ★1128（施工单 08）：**只登记草稿** —— receive 但不建 batch、不 enqueue。
+     *  草稿"会不会自己跑"由结构保证：`nextQueued` 只认 attempt，草稿没有 attempt。 */
+    planRequests(items: Array<Omit<Request, 'id' | 'revision'>>) {
+      return atomic(() => items.map(item => receive(item, false)))
+    },
+    /** ★1128（施工单 08）：把草稿**开工**（可一次多条）。batch 在这里才诞生 —— 派工的身份是"这一次放行"。
+     *  `after`/`dependsOn` 与派工同义；边在同一事务里写，后置从提交那一刻就不可能抢跑。 */
+    startDrafts(authorizingMessageId: string, items: Array<{ requestId: number; memberId: string; after?: number; dependsOn?: number }>, root?: string) {
+      const authorization = required(authorizingMessageId, 200)
+      const rootDir = typeof root === 'string' && root.trim() ? root.trim() : null
+      return atomic(() => {
+        /* ★1129c（老板拍板方案 A）：草稿开工同样要求判据 —— 否则"先存草稿、后放行"就成了绕开必填的后门，
+           而没判据的单开工后只能停在待验收等人工（正是这次要根治的坑）。 */
+        for (const item of items) {
+          const r = req(item.requestId)
+          if (!r.verify) {
+            throw new Error(`需求 #${item.requestId} 还没有判据，不能开工：请先用 team_v2_update 补判据（改代码填 command / 改界面填 ui / 写文档或交证据文件填 files），再开工。`)
+          }
+        }
+        const batch = insertBatch.get(authorization, Date.now(), rootDir) as { id: number }
+        const out: Array<{ request: Request; attempt: Attempt; index: number }> = []
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i]
+          const r = req(item.requestId)
+          const wd = withdrawOf.get(r.id) as { withdrawnAt?: number } | undefined
+          if (wd?.withdrawnAt) throw new Error(`需求 #${r.id} 已撤回，不能再开工`)
+          if (r.batchId) throw new Error(`需求 #${r.id} 已开工（批次 ${r.batchId}），不能重复开工`)
+          if (latest(r.id)) throw new Error(`需求 #${r.id} 已有执行记录，请用 team_v2_dispatch / team_v2_rework`)
+          if (!bindBatch.get(batch.id, r.id)) throw new Error('V2 draft start did not bind its request')
+          if (item.after !== undefined) {
+            const target = Number.isInteger(item.after) ? items[item.after - 1] : undefined
+            if (!target) throw new Error(`after=${item.after} 不指本次任何一项`)
+            linkDependency(r.id, target.requestId)
+          }
+          if (item.dependsOn !== undefined) linkDependency(r.id, item.dependsOn)
+          const attempt = enqueue.get(r.id, r.revision, required(item.memberId, 200)) as Attempt
+          out.push({ request: r, attempt, index: i })
+        }
+        return { batchId: batch.id, items: out }
+      })
+    },
+    /** ★1128（施工单 09）：**撤回 = 一条账本事实**，三种情况严格区分：
+     *  · 草稿（没有 attempt）→ 记 `withdrawnAt`（相位推导成 withdrawn）；
+     *  · 排队中（queued）→ 走 `advance('cancelled')`（没有副作用，可重新开工）；
+     *  · 运行中 / 待验收 → **拒绝**（要真停执行器，那条路是 team_v2_cancel）。 */
+    withdraw(requestId: number, reason: string) {
+      return atomic(() => {
+        const r = req(requestId)
+        const wd = withdrawOf.get(requestId) as { withdrawnAt?: number } | undefined
+        if (wd?.withdrawnAt) return { requestId, phase: 'withdrawn' as const, already: true }
+        const a = latest(requestId)
+        if (!a) {
+          markWithdrawn.run(Date.now(), requestId)
+          return { requestId, phase: 'withdrawn' as const, already: false }
+        }
+        if (a.phase === 'queued') {
+          advance(a, 'cancelled', a.artifact, required(reason || '用户撤回', 8_000))
+          markWithdrawn.run(Date.now(), requestId)
+          return { requestId, phase: 'cancelled' as const, already: false }
+        }
+        if (a.phase === 'cancelled') {
+          markWithdrawn.run(Date.now(), requestId)
+          return { requestId, phase: 'cancelled' as const, already: false }
+        }
+        throw new Error(`需求 #${requestId} 当前是「${a.phase}」：撤回只处理草稿和排队中的单；运行中/待验收请用 team_v2_cancel（会真停执行器）`)
       })
     },
     /** 追加/改验收（阶段1补正）：**生产唯一写入口**，来源必填（真实用户消息 id + 逐字引用）。
@@ -703,6 +939,35 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
         const updated = revise.get(text, requestId) as Request
         insertRevision.run(requestId, updated.revision, src.messageId, src.quote, text, 'revise', Date.now())
         return updated
+      })
+    },
+    /** ★1128k（交接单 ④「未开工前改需求」）：**没开工的单可以一句话改需求** ——
+        撤回（未开工的 queued 尝试）+ 改版（revision+1）+ 按同一成员重派，**一个事务**。
+        为什么不写成"先 revise 再 assign"两步：两步之间进程崩掉会留下"已撤回、没重派"的空单，
+        而用户眼里"改需求"就是一个动作（与 `rework` 同一个原子性理由）。
+        边界（硬）：只接受 草稿（没有 attempt）/ queued（还没开工、没有任何副作用）。
+        running / submitted / interrupted 一律拒绝 —— 那几种已经产生副作用事实，必须走结算路径。 */
+    reviseBeforeStart(requestId: number, acceptance: string, source: { messageId: string; quote: string }) {
+      return atomic(() => {
+        const current = req(requestId)
+        const old = latest(requestId)
+        if (old && ['running', 'submitted', 'interrupted'].includes(old.phase)) {
+          throw new Error(`#${requestId} 已经开工（${old.phase}），不能直接改需求：先结算当前尝试，或用 team_v2_note 追加要求`)
+        }
+        const text = required(acceptance, 8_000)
+        const src = { messageId: required(source.messageId, 200), quote: required(source.quote, 20_000) }
+        const prior = revisionBySource.get(requestId, src.messageId) as { revision: number; acceptance: string } | undefined
+        if (prior) {
+          if (prior.acceptance === text) return { request: current, attempt: old ?? null, replayed: true }
+          throw new Error('This user message already revised the request with different content')
+        }
+        if (old && old.phase === 'queued') advance(old, 'cancelled', old.artifact, '改需求前撤回（还没开工，无副作用）')
+        ensureBaseline(current)
+        const updated = revise.get(text, requestId) as Request
+        insertRevision.run(requestId, updated.revision, src.messageId, src.quote, text, 'revise', Date.now())
+        /* 草稿没有执行人 ⇒ 不 assign（谁做在开工那一刻才定，见 resolveTeamV2Drafts 的口径）。 */
+        const attempt = old ? (enqueue.get(requestId, updated.revision, old.memberId) as Attempt) : null
+        return { request: updated, attempt, replayed: false }
       })
     },
     /** 要求版本历史（阶段1补正）：只读、按版本升序。`kind='legacy'` 表示"阶段1之前的历史、来源不可核"，不是伪造版本。 */
@@ -750,6 +1015,49 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
     /** 依赖里未满足的第一条原因（无阻塞返回 null）—— 页面/工具都用这一个口径。 */
     dependencyBlocked(requestId: number): string | null {
       return dependencyBlocked(requestId)
+    },
+    /** ★1129e（老板拍板）：**依赖死锁的结构性根治**。
+     *
+     *  病根：`dependencyBlocked` 只回答"前置还没通过"，于是前置一旦进入 **确定不会再通过** 的终态
+     *  （failed / rejected / 撤回 / 排队取消），后单就永久 `queued` —— 不报错、不通知、队列看着正常但不推进
+     *  （真机：安装版 `#4/#5` 等 `#2` 从 16:29 等到现在）。
+     *
+     *  修法（事实推导，不是定时兜底）：**前置的终态直接决定后单的命运** ——
+     *   · 前置 failed / rejected / cancelled / withdrawn ⇒ 后单当场取消，原因写进账本；
+     *   · 前置 interrupted ⇒ **不动**（它还没定论，等人核对；那时后单排着是对的）；
+     *   · 前置 accepted ⇒ 正常放行（这一支不在这里处理）。
+     *  取消是账本事实（`advance` → cancelled），会进阶段汇报；用户/AI 想继续就重派前置再开工后单。 */
+    cancelBlockedDependents() {
+      const DEAD = new Set(['failed', 'rejected', 'cancelled'])
+      const plan: Array<{ attemptId: number; requestId: number; because: string }> = []
+      for (const a of allQueued.all() as Attempt[]) {
+        for (const edge of depsOf.all(a.requestId) as Array<{ dependsOn: number }>) {
+          const dep = req(edge.dependsOn)
+          const withdrawn = !!(dep as any).withdrawnAt
+          const depLatest = latest(dep.id)
+          const phase = depLatest ? String(depLatest.phase) : 'received'
+          if (!withdrawn && !DEAD.has(phase)) continue
+          plan.push({
+            attemptId: a.id,
+            requestId: a.requestId,
+            because: withdrawn
+              ? `前置需求 #${dep.id} 已撤回（不会再验收通过）`
+              : `前置需求 #${dep.id} 已进入 ${phase}（不会再验收通过）`,
+          })
+          break
+        }
+      }
+      if (!plan.length) return plan
+      return atomic(() => {
+        const out: typeof plan = []
+        for (const row of plan) {
+          const a = attemptById.get(row.attemptId) as Attempt | undefined
+          if (!a || a.phase !== 'queued') continue
+          advance(a, 'cancelled', a.artifact, `依赖死锁清理：${row.because}`)
+          out.push(row)
+        }
+        return out
+      })
     },
     dependencies(requestId: number) {
       return depsOf.all(requestId) as Array<{ dependsOn: number }>
@@ -904,12 +1212,12 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
      *  提前落库后，`drained` 直接用 OS 事实复核这些 pid。
      *  返回 `true` = 已落行；`false` = 这一单已不在 queued/running（**没记**，调用方必须如实留痕，
      *  不许当"没有残留"）。指纹未知就存 null —— 未知不能伪造。 */
-    noteAttemptPid(attemptId: number, pid: number, startStamp: string | null): boolean {
+    noteAttemptPid(attemptId: number, pid: number, startStamp: string | null, cmdline?: string | null): boolean {
       if (!Number.isSafeInteger(pid) || pid <= 0) return false
       return atomic(() => {
         const a = attemptById.get(attemptId) as Attempt | undefined
         if (!a || !['queued', 'running'].includes(a.phase)) return false   /* 只记在跑的这单 */
-        insertFencePid.run(attemptId, pid, startStamp ? String(startStamp) : null)
+        insertFencePid.run(attemptId, pid, startStamp ? String(startStamp) : null, cmdline ? String(cmdline).slice(0, 4000) : null)
         return true
       })
     },
@@ -977,11 +1285,11 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
         return true
       })
     },
-    /** 这条 attempt 名下记过的所有 pid（含工具启动时预登记的）。 */
-    attemptPids(attemptId: number): Array<{ pid: number; startStamp: string | null }> {
-      return (fencePidRows.all() as Array<{ attemptId: number; pid: number; startStamp: string | null }>)
+    /** 这条 attempt 名下记过的所有 pid（含工具启动时预登记的）。`cmdline` = spawn 时记下的原文，当次级身份用。 */
+    attemptPids(attemptId: number): Array<{ pid: number; startStamp: string | null; cmdline: string | null }> {
+      return (fencePidRows.all() as Array<{ attemptId: number; pid: number; startStamp: string | null; cmdline: string | null }>)
         .filter(row => Number(row.attemptId) === attemptId)
-        .map(row => ({ pid: Number(row.pid), startStamp: row.startStamp }))
+        .map(row => ({ pid: Number(row.pid), startStamp: row.startStamp, cmdline: row.cmdline ?? null }))
     },
     /** ★已按 OS 事实确认"副作用清理干净"的执行（证据，**不等于**人工核对过）。 */
     fenceReleases(): Array<{ attemptId: number; evidence: string; at: number }> {
@@ -1063,8 +1371,17 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
         const blocked = dependencyBlocked(requestId)
         if (blocked) throw new Error(`V2 request is blocked by dependency: ${blocked}`)
         if (working.get(a.memberId)) throw new Error('Member already running a team attempt')
-        if (workspace !== undefined) workspaceInsert.run(a.id, required(workspace, 4096))
+        if (workspace !== undefined && !workspaceFor.get(a.id)) workspaceInsert.run(a.id, required(workspace, 4096))
         return advance(a, 'running')
+      })
+    },
+    /** ★1128：**工作区一建好就落账**，不等开工边沿（`start` 要求 phase='queued'，天然来不及）。
+        为什么必须：建树 → `started()` 之间有一个窗口，这期间清孤儿看不到它
+        ⇒ 会把**刚建好、还没开工**的工作树当孤儿删掉（实测：attempt 10 被误删）。
+        "在哪干活"和"开工没有"是两件事，各记各的。 */
+    noteWorkspace(attemptId: number, root: string): void {
+      atomic(() => {
+        if (!workspaceFor.get(attemptId)) workspaceInsert.run(attemptId, required(root, 4096))
       })
     },
     submit(requestId: number, attemptId: number, artifact: string, report?: string): Attempt {
@@ -1120,7 +1437,9 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
       const report = getReport.get(attemptId, artifact)?.report
       return typeof report === 'string' && matchesMemberReport(artifact, report) ? report : null
     },
-    fail(requestId: number, attemptId: number, evidence: string): Attempt {
+    /** 落失败。`failureClass` = 分流判出来的类别（judge/env/delivery，见 `teamV2Failure`）：
+     *  它是**账本事实**，下游（轮次统计、换人、回归卡）都读它，不再从 evidence 文案里猜。 */
+    fail(requestId: number, attemptId: number, evidence: string, failureClass: 'judge' | 'env' | 'delivery' | null = null): Attempt {
       return atomic(() => {
         /* 失败可以发生在**开工前**（授权已失效 / 工作区变了 —— 没有任何副作用）：
            queued→failed 与 running→failed 是同一件事（这次尝试结束、用户可重派），
@@ -1129,15 +1448,28 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
         if (!a || a.id !== attemptId || a.requestId !== requestId || a.revision !== req(requestId).revision || !['queued', 'running'].includes(a.phase)) {
           throw new Error('Stale or invalid team attempt')
         }
-        return advance(a, 'failed', null, required(evidence, 8_000))
+        return advance(a, 'failed', null, required(evidence, 8_000), failureClass)
       })
     },
     /** Only the future validator bridge should call this, never a model-set completion checkbox. */
-    verify(requestId: number, attemptId: number, artifact: string, passed: boolean, evidence: string): Attempt {
+    verify(requestId: number, attemptId: number, artifact: string, passed: boolean, evidence: string, failureClass: 'judge' | 'env' | 'delivery' | null = null): Attempt {
       return atomic(() => {
         const a = current(requestId, attemptId, 'submitted')
         if (a.artifact !== artifact || typeof passed !== 'boolean') throw new Error('Invalid team verification receipt')
-        return advance(a, passed ? 'accepted' : 'rejected', a.artifact, required(evidence, 8_000))
+        return advance(a, passed ? 'accepted' : 'rejected', a.artifact, required(evidence, 8_000), failureClass)
+      })
+    },
+    /** ★1128（**打回噪音的真因**）：打回 = verify(false) + 重派新尝试，必须是**一个原子事实**。
+        拆成两个事务时，账本在中间处于"这一批全部 stopped"的状态 ⇒ `settleBatch` 认为批次终结，
+        每次打回都产生一次结算 + 一张回归卡（实测同一批被结算投递 3 次，主 agent 被叫 3 遍）。
+        放进同一个事务后，提交时已是"新 attempt queued"，批次没有终结 —— 不该结算，也不会结算。 */
+    rework(requestId: number, attemptId: number, artifact: string, evidence: string, memberId: string, failureClass: 'judge' | 'env' | 'delivery' | null = null): Attempt {
+      return atomic(() => {
+        const a = current(requestId, attemptId, 'submitted')
+        if (a.artifact !== artifact) throw new Error('Invalid team verification receipt')
+        advance(a, 'rejected', a.artifact, required(evidence, 8_000), failureClass)
+        const r = req(requestId)
+        return enqueue.get(r.id, r.revision, required(memberId, 200)) as Attempt
       })
     },
     checkFile(requestId: number, attemptId: number, artifact: string, read: (workspace: string) => TeamFileCheck) {
@@ -1230,7 +1562,109 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
         throw new Error('Team stage report was already delivered by a different message')
       })
     },
+    /** ★1128k（老板拍板 A）：把「这单只能等人」写成账本事实。幂等：同一 attempt 只一行，`since` 不重置。 */
+    markAwaitingHuman(requestId: number, attemptId: number, reason: string) {
+      if (!Number.isSafeInteger(requestId) || requestId < 1) throw new Error('Invalid team request id')
+      if (!Number.isSafeInteger(attemptId) || attemptId < 1) throw new Error('Invalid team attempt id')
+      const why = required(reason, 2000)
+      return atomic(() => { insertAwaitingHuman.run(attemptId, requestId, why, Date.now()); return true })
+    },
+    /** 还没提醒过的待验收单（提醒过的不再返回 —— "每批一条"的幂等就靠 `notifiedAt` 这一列）。
+     *  ★1129c：**不加"定时重发"** —— 卡住的根因是派单时没写判据，靠反复喊人是补丁（老板："偏离设计"）。
+     *  根治在派单口：`team_v2_dispatch` 没有可机核判据就拒收。 */
+    pendingHumanNotices() {
+      return pendingAwaitingHuman.all() as Array<{ attemptId: number; requestId: number; reason: string; since: number; title: string; memberId: string }>
+    },
+    /** 只有真的交给通知队列之后才标记（没送到就不算送达，下一趟会再捡起来）。 */
+    markHumanNotified(attemptIds: number[], at = Date.now()) {
+      if (!Array.isArray(attemptIds) || !attemptIds.length || attemptIds.some(id => !Number.isSafeInteger(id) || id < 1)) {
+        throw new Error('Invalid team awaiting-human selection')
+      }
+      return atomic(() => {
+        let changed = 0
+        for (const id of attemptIds) changed += markAwaitingNotified.run(at, id).changes ? 1 : 0
+        return changed
+      })
+    },
+    /** ★1128k：登记"这一单交付了哪些文件"（相对项目根）。唯一写入点 = 交付成功那一刻。
+     *  重复登记覆盖（交付是最终事实，不累积）；非法输入一律拒绝，不写半条。 */
+    noteDelivery(attemptId: number, files: string[]) {
+      if (!Number.isSafeInteger(attemptId) || attemptId < 1) throw new Error('Invalid team delivery attempt')
+      if (!Array.isArray(files) || files.some(f => typeof f !== 'string' || !f.trim())) {
+        throw new Error('Invalid team delivery file list')
+      }
+      const list = [...new Set(files.map(f => f.trim()))].slice(0, 500)
+      return atomic(() => {
+        putDeliveryFiles.run(attemptId, JSON.stringify(list), Date.now())
+        return list
+      })
+    },
+    /** ★1128 攻坚②：开工那一刻给**项目根**拍的指纹（内容级 tree 哈希）。
+     *  只写一次：同一 attempt 的基线是"开工时的样子"，重复调用不能把它改成后来的样子。 */
+    noteRootBase(attemptId: number, tree: string, at = Date.now()) {
+      if (!Number.isSafeInteger(attemptId) || attemptId < 1) throw new Error('Invalid team root fence attempt')
+      if (typeof tree !== 'string' || !/^[0-9a-f]{40,64}$/i.test(tree)) throw new Error('Invalid team root base tree')
+      return atomic(() => {
+        const exists = rootFenceRow.get(attemptId) as { baseTree?: string } | undefined
+        if (exists) return false
+        insertRootBase.run(attemptId, tree, at)
+        return true
+      })
+    },
+    /** ★1128 攻坚②：交付前的第二份指纹 + 两次之间的真实变化（越界证据）。
+     *  `breach` 空数组也表示"拍了、对比过、没变化" —— 与"没拍成"（没有 closeTree）是两件事。
+     *  只有存在基线时才允许写；重复调用不覆盖（第一次交付前的事实才是事实）。 */
+    noteRootClose(attemptId: number, tree: string, breach: Array<{ path: string; status: string }>, at = Date.now()) {
+      if (!Number.isSafeInteger(attemptId) || attemptId < 1) throw new Error('Invalid team root fence attempt')
+      if (typeof tree !== 'string' || !/^[0-9a-f]{40,64}$/i.test(tree)) throw new Error('Invalid team root close tree')
+      if (!Array.isArray(breach) || breach.some(c => !c || typeof c.path !== 'string' || !c.path.trim() || typeof c.status !== 'string')) {
+        throw new Error('Invalid team root breach list')
+      }
+      const list = breach.slice(0, 2000).map(c => ({ path: c.path.trim(), status: c.status }))
+      return atomic(() => closeRootFence.run(tree, at, JSON.stringify(list), at, attemptId).changes > 0)
+    },
+    /** 项目根围栏全貌（没拍过 ⇒ undefined，不假装"没变化"）。 */
+    rootFenceOf(attemptId: number) {
+      const row = rootFenceRow.get(Number(attemptId)) as
+        { baseTree: string; baseAt: number; closeTree: string | null; closeAt: number | null; breach: string | null; breachedAt: number | null } | undefined
+      if (!row) return undefined
+      let breach: Array<{ path: string; status: string }> | null = null
+      if (row.breach) {
+        let parsed: unknown
+        try { parsed = JSON.parse(row.breach) } catch { throw new Error('Team root fence breach is not valid JSON') }
+        if (!Array.isArray(parsed)) throw new Error('Team root fence breach is not a list')
+        breach = parsed.filter((c): c is { path: string; status: string } =>
+          !!c && typeof c.path === 'string' && typeof c.status === 'string')
+      }
+      return { baseTree: row.baseTree, baseAt: row.baseAt, closeTree: row.closeTree, closeAt: row.closeAt, breach, breachedAt: row.breachedAt }
+    },
+    /** ★1129（审计②）：在 [fromAt, toAt] 窗口内、**别的单**交付过的文件路径（去重）。
+     *  围栏差集减去它，才是"开工以来项目根上可能属于本单越界写入"的部分；
+     *  多槽并行时这一减是必须的，否则每一单都会看见别人刚落地的文件。 */
+    deliveriesBetween(fromAt: number, toAt: number, excludeAttemptId: number): string[] {
+      if (!Number.isSafeInteger(excludeAttemptId) || excludeAttemptId < 1) throw new Error('Invalid team delivery attempt')
+      if (!Number.isFinite(fromAt) || !Number.isFinite(toAt) || toAt < fromAt) throw new Error('Invalid team delivery window')
+      const paths = new Set<string>()
+      for (const row of deliveriesInWindow.all(excludeAttemptId, fromAt, toAt) as Array<{ files?: string }>) {
+        let parsed: unknown
+        try { parsed = JSON.parse(String(row.files || '[]')) } catch { throw new Error('Team delivery record is not valid JSON') }
+        if (!Array.isArray(parsed)) throw new Error('Team delivery record is not a file list')
+        for (const p of parsed) if (typeof p === 'string' && p.trim()) paths.add(p.trim())
+      }
+      return [...paths]
+    },
+    /** 交付文件清单（没交付过 ⇒ 空数组）。JSON 坏了就抛错，不静默返回空冒充"没交付"。 */
+    deliveryOf(attemptId: number): string[] {
+      const row = deliveryOfAttempt.get(Number(attemptId)) as { files?: string } | undefined
+      if (!row?.files) return []
+      let parsed: unknown
+      try { parsed = JSON.parse(row.files) } catch { throw new Error('Team delivery record is not valid JSON') }
+      if (!Array.isArray(parsed)) throw new Error('Team delivery record is not a file list')
+      return parsed.filter((x): x is string => typeof x === 'string')
+    },
     pendingReviewChoices() { return pendingReviews.all() as Array<{ id: number; title: string }> },
+    /** ★1128k：**全部**待验收单（无 LIMIT），只给周期性自愈扫描用 —— 别拿选择器那条顶替。 */
+    allPendingReviewRows() { return allPendingReviews.all() as Array<{ id: number; attemptId: number; artifact: string }> },
     reviewCandidate(requestId: number) { return project(req(requestId)) },
     recordReview(receipt: ReviewReceipt, fileCheckId: number | null, result: ReviewExecution) {
       return atomic(() => recordReview.run(receipt.attemptId, receipt.artifact, fileCheckId, Date.now(), JSON.stringify(result)))
@@ -1263,13 +1697,50 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
       }
       const cursorId = beforeId ?? Number.MAX_SAFE_INTEGER
       const rows = (messageId === undefined ? pageDesc.all(cursorId, limit + 1) : pageForSourceDesc.all(required(messageId, 200), cursorId, limit + 1)) as Request[]
-      return { items: rows.slice(0, limit).map(project), nextBeforeId: rows.length > limit ? rows[limit - 1].id : null }
+      const pageItems = rows.slice(0, limit)
+      /* 当前页涉及的批次摘要（同一批次可能被分页截断，所以区间按**整批**查，不按当前页算）。 */
+      const batchIds = [...new Set(pageItems.map(row => (row as Request).batchId).filter((id): id is number => typeof id === 'number'))]
+      const batches = batchIds
+        .map(id => batchSummary.get(id) as { batchId: number; minId: number; maxId: number; count: number; dispatchedAt: number | null } | undefined)
+        .filter((row): row is { batchId: number; minId: number; maxId: number; count: number; dispatchedAt: number | null } => !!row)
+      return { items: pageItems.map(project), nextBeforeId: rows.length > limit ? rows[limit - 1].id : null, batches }
     },
     attempts(requestId: number) { req(requestId); return attempts.all(requestId) as Attempt[] },
+    /** ★1128（老板拍板：不同失败不能一样处理）：这一单**真正该记在成员账上**的尝试数。
+     *  `env`（供应商侧不可用：429/额度耗尽/5xx/超时/网络）不算成员跑坏一轮 ⇒ 不进 3 次预算。
+     *  判据是账本列 `failureClass`，不是 evidence 里的文案。 */
+    attemptRounds(requestId: number) {
+      req(requestId)
+      return (attempts.all(requestId) as Attempt[]).filter(a => a.failureClass !== 'env').length
+    },
+    /** 这一单已经 env 失败了几次 —— 「换一个人再失败就直接停」就靠这个计数：
+     *  0 = 没换过；1 = 已经换过一次（再 env 失败必须停，不许连环换人烧全团队）。 */
+    envFailures(requestId: number) {
+      req(requestId)
+      return (attempts.all(requestId) as Attempt[]).filter(a => a.failureClass === 'env').length
+    },
     /** ★1124：按 attemptId 单查（中断单合并沙箱产物时要看它有没有 artifact）。 */
     attemptById(attemptId: number) { return attemptByIdStmt.get(attemptId) as Attempt | undefined },
     /** ★1124：这一单的执行工作区（双槽下是 <父工作区>/.nis-attempts/<id>）。 */
     workspaceOf(attemptId: number) { const row = workspaceFor.get(attemptId) as { root?: string } | undefined; return row?.root },
+    /** 这一单的**项目根**（派工那一刻落库的唯一事实，批次级）。null = 老账本没声明 ⇒
+     *  调用方按会话工作目录处理（既有行为），不在这里替历史猜一个根。 */
+    rootOf(requestId: number) {
+      const row = rootOfRequest.get(requestId) as { root?: string | null } | undefined
+      const root = typeof row?.root === 'string' ? row.root.trim() : ''
+      return root || null
+    },
+    /** 这个账本里**声明过的所有项目根**（去重）—— 启动清理孤儿 worktree 时要按它逐个扫。 */
+    roots() {
+      return (allRoots.all() as Array<{ root: string }>).map(row => String(row.root || '').trim()).filter(Boolean)
+    },
+    /** **还活着的尝试**的工作区（queued/running/submitted/interrupted）——
+     *  清孤儿工作树的唯一 keep 集合：这些目录不能删（还在干活 / 还没人确认）。 */
+    liveWorkspaces() {
+      return (liveAttemptIds.all() as Array<{ id: number }>)
+        .map(row => workspaceFor.get(Number(row.id))?.root)
+        .filter((ws): ws is string => typeof ws === 'string' && ws.length > 0)
+    },
     /** Execution facts only. Not the UI's combined roster (which also includes member DMs). */
     runningMembers() { return activeMembers.all() as Array<{ memberId: string; requestId: number; attemptId: number }> },
     close() { db.close() },

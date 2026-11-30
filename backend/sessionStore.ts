@@ -588,14 +588,23 @@ export function bodyFileOf(id: string): string {
   return segFile(sid, list.length ? list[list.length - 1] : '0001.jsonl')
 }
 
-/** 列出磁盘上所有新格式会话 id（只认 meta.json 这个磁盘事实；启动补读用）。
- *  扫描失败记 ERROR 并返回空列表 —— 由调用方决定怎么处理，绝不静默当成"没有会话"。 */
+/** 列出磁盘上所有新格式会话 id。
+ *  ★1128e（找茬 A4）：判据从"必须有 meta.json"改成"**有正文或 meta**"。
+ *  原来只认 meta.json ⇒ 真缺 meta 的会话**连列表都进不去**（用户看不见它存在过，
+ *  比"只留一行 console"更糟），`metaMissing` 也永远发不出去。
+ *  现在：目录里有任意 `.jsonl` 正文或 meta.json 就算一条会话；缺 meta 的由 payload 标 `metaMissing`。 */
 export function listSessionIds(): string[] {
   const c = C()
   try {
     return fs.readdirSync(c.dir, { withFileTypes: true })
-      .filter((d) => d.isDirectory() && !d.name.startsWith('_') && idSafe(d.name) &&
-        fs.existsSync(path.join(c.dir, d.name, 'meta.json')))
+      .filter((d) => d.isDirectory() && !d.name.startsWith('_') && idSafe(d.name))
+      .filter((d) => {
+        const dir = path.join(c.dir, d.name)
+        if (fs.existsSync(path.join(dir, 'meta.json'))) return true
+        try {
+          return fs.readdirSync(dir).some((f) => f.endsWith('.jsonl'))
+        } catch { return false }
+      })
       .map((d) => d.name)
   } catch (e) {
     console.error('[session-store] 列出新格式会话失败：', String((e as any)?.message || e))
@@ -609,11 +618,16 @@ export function readSessionPayload(id: string): Record<string, any> | null {
   if (!idSafe(sid)) return null
   const p = pth(sid)
   let meta: any = {}
+  /* ★1128e（找茬 A4）：**真缺 meta 要能被界面看见**，不能只留一行 console。
+     payload 里带 `metaMissing`（列出缺的是什么），列表与会话顶部据此提示；
+     假缺（索引残留 / 成员会话双读）已在别处修掉，所以这里出现就是真事件。 */
+  let metaMissing: string[] | null = null
   if (fs.existsSync(p.meta)) {
     try { meta = JSON.parse(fs.readFileSync(p.meta, 'utf-8')) } catch (e) {
       throw new Error(`会话 meta 不可用（${path.basename(p.meta)}）：${String((e as any)?.message || e)}`)
     }
   } else {
+    metaMissing = ['title', 'usage']
     console.warn(`[session-store] ${sid.slice(0, 8)} 缺 meta 文件（标题/usage 等元数据缺失，内容完好）`)
   }
   const r = replayAll(sid, meta)
@@ -623,7 +637,7 @@ export function readSessionPayload(id: string): Record<string, any> | null {
     delete meta.__msCount
     delete meta.segments      // 段索引是落盘内部数据，不往上层 payload 里带
   }
-  return { ...(meta || {}), id: sid, messages: r.messages }
+  return { ...(meta || {}), id: sid, messages: r.messages, ...(metaMissing ? { metaMissing } : {}) }
 }
 
 /** 扫描目录读全部会话 payload（boot 用；`onlyId` 时只读那一个） */

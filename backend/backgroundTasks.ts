@@ -469,7 +469,11 @@ export function bgStartCommand(command: string, opts: BgStartOpts): { ok: boolea
   const cwd = opts.cwd || process.cwd()
   const t: BgTask = {
     task_id: nextId(),
-    title: opts.title || cmd.slice(0, 60),
+    /* ★1133（老板："后台任务的这个命令能不能不显示？影响观感"）：原来 title 缺省就取命令前 60 字，
+       于是一整行 `$p1="D:\nis0924-trash\..."` 直接当标题糊在界面上。
+       根因不是"显示层该截断"，而是**创建时没给人类可读的名字**（`bg_start` 的 intent 是可选参数）。
+       缺省不再露命令原文；界面上仍有「命令」类型标签，点开详情能看到完整命令。 */
+    title: opts.title || '后台命令',
     kind: 'command',
     status: 'background',
     conversationId: String(opts.conversationId || ''),

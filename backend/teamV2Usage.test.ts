@@ -111,18 +111,21 @@ test('team totals keep A, members and C apart — C is added exactly once', () =
 
 test('coordination usage is attributed by turn: a turn that called a team tool counts whole', () => {
   /* ★1124（老板要真实数值）：一轮里只要出现 team_v2_* 工具调用，该轮 assistant 消息的 usage 整轮计入协调；
-     同轮混用（既调团队工具又读文件）也整轮算；没调团队工具的那一轮不算。 */
+     同轮混用（既调团队工具又读文件）也整轮算；没调团队工具的那一轮不算。
+     ⚠️ ★1128k：这里必须用 **session.messages 的真实形状 `tool_use`** ——
+     原来写的是 transcript 的 `toolCall`，于是这条测试一直把"恒 0"锁成"通过"：
+     实测 dev 会话有 36 次 team_v2_dispatch，面板 coordination 却是 no-records（calls=0）。 */
   const messages = [
     { role: 'user', content: [{ type: 'text', text: '派两单' }] },
     {
-      role: 'assistant', usage: { input: 1000, output: 100, cacheRead: 400 }, content: [
-        { type: 'toolCall', name: 'team_v2_dispatch', arguments: {} },
-        { type: 'toolCall', name: 'fs_read', arguments: {} },
+      role: 'assistant', usage: { promptTokens: 1000, completionTokens: 100, cacheReadTokens: 400, cacheWriteTokens: 0 }, content: [
+        { type: 'tool_use', name: 'team_v2_dispatch', input: {} },
+        { type: 'tool_use', name: 'fs_read', input: {} },
       ],
     },
-    { role: 'assistant', usage: { input: 500, output: 50, cacheRead: 0 }, content: [{ type: 'text', text: '已派发' }] },
+    { role: 'assistant', usage: { promptTokens: 500, completionTokens: 50, cacheReadTokens: 0, cacheWriteTokens: 0 }, content: [{ type: 'text', text: '已派发' }] },
     { role: 'user', content: [{ type: 'text', text: '顺便看下这个文件' }] },
-    { role: 'assistant', usage: { input: 800, output: 80, cacheRead: 0 }, content: [{ type: 'toolCall', name: 'fs_read', arguments: {} }] },
+    { role: 'assistant', usage: { promptTokens: 800, completionTokens: 80, cacheReadTokens: 0, cacheWriteTokens: 0 }, content: [{ type: 'tool_use', name: 'fs_read', input: {} }] },
   ]
   const c = projectCoordinationUsage(messages)
   assert.equal(c.turns, 1, '只有第一轮是协调轮')
@@ -140,7 +143,7 @@ test('coordination usage is attributed by turn: a turn that called a team tool c
 
   const unknown = projectCoordinationUsage([
     { role: 'user', content: [] },
-    { role: 'assistant', content: [{ type: 'toolCall', name: 'team_v2_status', arguments: {} }] },
+    { role: 'assistant', content: [{ type: 'tool_use', name: 'team_v2_status', input: {} }] },
   ])
   assert.equal(unknown.status, 'unavailable', '有协调轮但没 usage 回执 ⇒ 未知，不拿 0 冒充')
   assert.equal(unknown.known, null)
