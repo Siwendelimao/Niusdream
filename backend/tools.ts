@@ -20,6 +20,7 @@ import { execFile } from 'node:child_process'
 import type { AgentTool } from './agentCompat.ts'
 import { snapshotFile, snapshotTree, markAfterContent, listChanges, changeStatus, restoreChange, historyStats, diffStat } from './fileHistory.ts'
 import { createTask, listTasks, updateTask, removeTask, runTaskNow, describeSchedule } from './scheduledTasks.ts'
+import { BRAND_NAME } from './brand.ts'
 /* ★1126：视频生成挂到后台任务（异步任务制，不阻塞对话） */
 import { bgStartVideo } from './backgroundTasks.ts'
 import { acquireFileWrite, fileLockDenyMessage } from './fileLocks.ts'
@@ -72,6 +73,30 @@ function noteWrittenPath(sessionId: string | undefined, absPath: string): void {
 export function wasWrittenBySession(sessionId: string | undefined, absPath: string): boolean {
   if (!sessionId || !absPath) return false
   return sessionWrittenAbs.get(sessionId)?.has(path.normalize(absPath)) === true
+}
+
+/** ★1130（老板拍板：文件卡片用**后端给的位置**，不要前端按工作区拼）：
+ *  把一个**相对路径**对回"本会话真的写过的绝对路径"。
+ *
+ *  真实场景（2.3.4 实测）：主 agent 把报告写到 `D:\<代码仓>\docs\x.md`，消息里写的是 `docs/x.md`；
+ *  用户点预览 ⇒ 按会话工作区拼成 `C:\...\chat_xxx\docs\x.md` ⇒ ENOENT。
+ *  正确事实不是"猜一个目录"，而是**它自己写到哪了**（fs_write/fs_edit 成功时已登记，见 sessionWrittenAbs）。
+ *
+ *  只认**唯一命中**：多个候选一律返回 null（让上层如实报"文件不在工作区"，绝不在几个位置里挑一个）。 */
+export function writtenPathForRelative(sessionId: string | undefined, relPath: string): string | null {
+  const raw = String(relPath || '').trim()
+  if (!sessionId || !raw || path.isAbsolute(raw)) return null
+  const set = sessionWrittenAbs.get(sessionId)
+  if (!set || !set.size) return null
+  const want = path.normalize(raw).replace(/^[.][\\/]/, '').toLowerCase()
+  if (!want) return null
+  const withSep = path.sep + want
+  const hits: string[] = []
+  for (const abs of set) {
+    const n = path.normalize(abs).toLowerCase()
+    if (n.endsWith(withSep) || n === want) hits.push(abs)
+  }
+  return hits.length === 1 ? hits[0] : null
 }
 
 /** 快照来源标识默认值（主 agent）。0910 二批 F：成员实例改用 buildSessionTools(cwd, actor) 闭包捕获，
@@ -1199,7 +1224,7 @@ const noteParams = Type.Object({
 })
 
 function upsertProjectNote(raw: string, section: string, text: string): string {
-  const head = '# 项目档案（NiusDream 自动维护）\n\n> 同一工作区的所有对话共享这份档案；新窗口会自动在系统提示里看到它的「档案卡」（体量+各节行范围+最近任务）——要细节用 project_note(action="read", section="…") 按节取，**别整份读**。\n'
+  const head = '# 项目档案（' + BRAND_NAME + ' 自动维护）\n\n> 同一工作区的所有对话共享这份档案；新窗口会自动在系统提示里看到它的「档案卡」（体量+各节行范围+最近任务）——要细节用 project_note(action="read", section="…") 按节取，**别整份读**。\n'
   const sections: Record<string, string[]> = {}
   for (const s of NOTE_SECTIONS) sections[s] = []
   if (raw) {
@@ -1288,7 +1313,7 @@ export function buildProjectNoteTool(cwd: string): AgentTool<typeof noteParams, 
  *  挂后台 → 立刻拿到 task_id 继续干别的；结束时 server 会 steer 一条通知回来（见 backgroundTasks.ts）。
  */
 const bgStartParams = Type.Object({
-  title: Type.String({ description: '任务名（给人看的短标题，如「下载 NiusDream 模型」「npm install」）' }),
+  title: Type.String({ description: '任务名（给人看的短标题，如「下载 ' + BRAND_NAME + ' 模型」「npm install」）' }),
   command: Type.Optional(Type.String({ description: '要后台执行的 shell 命令（与 run_command 同一套 Shell 语义）；与 url 二选一' })),
   url: Type.Optional(Type.String({ description: '要后台下载的 http(s) 地址；配 dest 使用' })),
   dest: Type.Optional(Type.String({ description: '下载保存路径（绝对路径或相对会话工作区）' })),
@@ -1535,7 +1560,7 @@ export function buildListDirTool(cwd: string): AgentTool<any> {
     name: 'list_dir',
     label: '列目录',
     description: '列出目录内容（文件/子目录 + 大小），毫秒级返回。找文件/看结构用它，别再 run_command dir。'
-      + 'path 不填=会话工作区根；要看更深层就带 depth（默认 1 层，最多 3）。工作区外的「允许根」（文档/桌面/下载/NiusDream 工程目录等）也能列。',
+      + 'path 不填=会话工作区根；要看更深层就带 depth（默认 1 层，最多 3）。工作区外的「允许根」（文档/桌面/下载/' + BRAND_NAME + ' 工程目录等）也能列。',
     parameters: Type.Object({
       path: Type.Optional(Type.String({ description: '目录路径（相对工作区或绝对路径；不填=工作区根；允许根内的工作区外目录也可）' })),
       depth: Type.Optional(Type.Number({ description: '递归层数（默认 1，最多 3；大目录别贪深）' })),

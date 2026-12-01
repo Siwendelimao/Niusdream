@@ -346,6 +346,15 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
     if (!requestColumns.some(column => column.name === 'needsVisualCheck')) {
       db.exec('ALTER TABLE request ADD COLUMN needsVisualCheck INTEGER')
     }
+    /* ★1130（老板拍板"驳回≠结束"）：驳回后这单是**挂着**的（主 agent 还能安排重做），
+       只有用户点了「结束」才算放弃；主 agent 重新派人做之后，原单标"已重派 → #新单"。
+       两列都是账本事实，老库留 NULL（历史 rejected 单按"已驳回挂着"显示，不伪造结论）。 */
+    if (!requestColumns.some(column => column.name === 'abandonedAt')) {
+      db.exec('ALTER TABLE request ADD COLUMN abandonedAt INTEGER')
+    }
+    if (!requestColumns.some(column => column.name === 'reworkedTo')) {
+      db.exec('ALTER TABLE request ADD COLUMN reworkedTo INTEGER')
+    }
     /* ★1129i（真机：#29 的残留进程因为"没有启动指纹"杀不掉 ⇒ 围栏卡死，只能等人）：
        fence_pid 加一列**命令行**当次级身份。指纹是首选（pid + 创建时间唯一），
        但进程刚 spawn 时 Windows 常查不到创建时间（多进程应用尤其慢），这时命令行是**我们自己记下的原文事实**，
@@ -382,7 +391,11 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
   /** ★1128k：1 = 这单涉及界面外观（代码核过也只算"仅代码通过"）；NULL = 不涉及。 */
   needsVisualCheck?: number | null
   /** ★1129（老板：需求单按批次分组）：这一单属于哪一批派工。NULL = 老账本/单条派发（前端归"未分批"）。 */
-  batchId?: number | null }
+  batchId?: number | null
+  /** ★1130（老板拍板"驳回≠结束"）：用户点「结束」的时刻。NULL = 驳回后仍挂着（主 agent 还能安排重做）。 */
+  abandonedAt?: number | null
+  /** ★1130：主 agent 重新派人做之后指向的新单号（原单标"已重派 → #新单"，从挂着里收掉）。 */
+  reworkedTo?: number | null }
   type Phase = 'queued' | 'running' | 'submitted' | 'accepted' | 'rejected' | 'failed' | 'interrupted' | 'cancelled'
   /* ★1128c（复测 P0 真因）：**终态**的唯一口径 —— 结算触发、settledAt 落点两处共用一个源。
      `submitted` 刻意不在其中：它是"成员刚交付、自动验收还没有结论"的中间态，
@@ -494,7 +507,9 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
   const procIntentRows = db.prepare('SELECT id, attemptId, token, tool, at, pid FROM proc_intent WHERE attemptId = ?')
   const insertFenceRelease = db.prepare('INSERT OR REPLACE INTO fence_release(attemptId, evidence, at) VALUES (?, ?, ?)')
   const fenceReleaseRows = db.prepare('SELECT attemptId, evidence, at FROM fence_release ORDER BY attemptId')
-  const activeMembers = db.prepare("SELECT memberId, requestId, id AS attemptId FROM attempt WHERE phase = 'running' ORDER BY requestId")
+  const activeMembers = db.prepare("SELECT a.memberId AS memberId, a.requestId AS requestId, a.id AS attemptId, COALESCE(r.title,'') AS title FROM attempt a LEFT JOIN request r ON r.id = a.requestId WHERE a.phase = 'running' ORDER BY a.requestId")
+  /** ★1130：驳回通知要写清"哪一单"——标题取账本原值，不从会话正文里猜。 */
+  const requestTitleStmt = db.prepare('SELECT title FROM request WHERE id = ?')
   const workspaceInsert = db.prepare('INSERT INTO attempt_workspace (attemptId, root) VALUES (?, ?)')
   const workspaceFor = db.prepare('SELECT root FROM attempt_workspace WHERE attemptId = ?')
   const attemptByIdStmt = db.prepare('SELECT * FROM attempt WHERE id = ?')
@@ -519,6 +534,9 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
   const rootOfRequest = db.prepare(`SELECT b.root AS root FROM request r JOIN dispatch_batch b ON b.id = r.batchId WHERE r.id = ?`)
   const withdrawOf = db.prepare('SELECT withdrawnAt FROM request WHERE id = ?')
   const markWithdrawn = db.prepare('UPDATE request SET withdrawnAt = ? WHERE id = ? AND withdrawnAt IS NULL')
+  /* ★1130：驳回后的两条去向（用户点了「结束」/ 主 agent 已重派）—— 见 request 表迁移处注释 */
+  const markAbandoned = db.prepare('UPDATE request SET abandonedAt = ? WHERE id = ? AND abandonedAt IS NULL')
+  const markReworkedStmt = db.prepare('UPDATE request SET reworkedTo = ? WHERE id = ? AND reworkedTo IS NULL')
   const allRoots = db.prepare(`SELECT DISTINCT root FROM dispatch_batch WHERE root IS NOT NULL AND root <> ''`)
   const liveAttemptIds = db.prepare(`SELECT id FROM attempt WHERE phase IN ('queued','running','submitted','interrupted')`)
   const bindBatch = db.prepare('UPDATE request SET batchId = ? WHERE id = ? AND batchId IS NULL RETURNING id')
@@ -629,9 +647,24 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
   function current(requestId: number, id: number, phase: Phase): Attempt {
     const a = latest(requestId)
     if (!a || a.id !== id || a.phase !== phase || a.revision !== req(requestId).revision) {
-      throw new Error('Stale or invalid team attempt')
+      /* ★1130（老板截图里那条英文红字 `Stale or invalid team attempt`）：把**具体哪一条对不上**说出来。
+         原来只有一句笼统英文，用户看到的就是"点开弹层就报错"，真实原因（你看的是旧尝试 / 相位已推进 /
+         验收条件被改过）全被吞掉 —— 现场只能靠猜。文案给事实，不给术语。 */
+      const detail = !a ? '这一单没有任何尝试记录'
+        : a.id !== id ? `你打开的是尝试 #${id}，账本里最新是 #${a.id}`
+          : a.phase !== phase ? `尝试 #${a.id} 现在的状态是「${a.phase}」，不是「${phase}」`
+            : '这一单的验收条件被改过（版本不匹配）'
+      throw new Error(`这条工单已经不是你看的那一版：${detail}。请刷新工单列表后重试。`)
     }
     return a
+  }
+  /** ★1130：**一批是不是都交回了**（唯一判据：每单都有 attempt、版本没变、且都不在 queued/running）。
+   *  结算（settleBatch）和"交回就该结算了"的信号（advance 里的 submitted 边沿）都读这一处 ——
+   *  两处各写一遍条件必然漂移。 */
+  function batchAllReturned(batchId: number): boolean {
+    const rows = batchRequests.all(batchId) as StageBatchRow[]
+    return rows.length > 0 && rows.every(row => row.attemptId !== null && row.attemptRevision === row.requestRevision &&
+      row.phase !== 'queued' && row.phase !== 'running')
   }
   function advance(a: Attempt, phase: Phase, artifact = a.artifact, evidence = a.evidence, failureClass: string | null = null) {
     const settledAt = SETTLED_PHASES.includes(phase) ? Date.now() : null
@@ -648,6 +681,19 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
     if ((a.phase === 'queued' || a.phase === 'running' || a.phase === 'submitted') && SETTLED_PHASES.includes(phase)) {
       const batchId = (batchOfRequest.get(a.requestId) as { batchId: number | null } | undefined)?.batchId
       if (typeof batchId === 'number') stoppedBatches.add(batchId)
+    }
+    /* ★1130（老板拍板方案 A："交回就通知"，不再等整批终结）：
+       成员一交回（running → submitted）就把这条批次登记给宿主结算。
+       `settleBatch` 自己的判据是"每单都有 attempt、且都不在 queued/running"（submitted 算交回），
+       所以这里只是把"该结算了"这个信号提前到交付那一刻：**一批活全交回来了就出回归卡**，
+       不管自动验收过没过、有没有停在等人审。
+       幂等不变：`insertSettlement` 的 UNIQUE(batchId, attemptKey) 保证同一次尝试只结算一次 ⇒
+       之后用户点通过/驳回不会再冒第二张卡（这正是老板要的"通过静默"）。
+       原口径只认终态（上面 647-654 的历史注释），结果就是"自动验收没过、停在待审"时整批不通知，
+       用户点了通过才出卡 —— 老板实测到的就是这个。 */
+    if (phase === 'submitted') {
+      const batchId = (batchOfRequest.get(a.requestId) as { batchId: number | null } | undefined)?.batchId
+      if (typeof batchId === 'number' && batchAllReturned(batchId)) stoppedBatches.add(batchId)
     }
     return row
   }
@@ -693,9 +739,8 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
   function settleBatch(batchId: number, settledAt: number): boolean {
     const rows = batchRequests.all(batchId) as StageBatchRow[]
     if (!rows.length) throw new Error('Team stage batch has no work item')
-    const stopped = rows.every(row => row.attemptId !== null && row.attemptRevision === row.requestRevision &&
-      row.phase !== 'queued' && row.phase !== 'running')
-    if (!stopped) return false
+    /* ★1130：判据抽到 `batchAllReturned` —— 与 advance 里"交回就该结算"的信号同一个口径。 */
+    if (!batchAllReturned(batchId)) return false
     const items = rows.map(row => ({ requestId: row.requestId, revision: row.requestRevision, attemptId: Number(row.attemptId) }))
     const settlement = insertSettlement.get(batchId, stageAttemptKey(items), settledAt) as { id: number } | undefined
     if (!settlement) return false
@@ -888,6 +933,38 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
           out.push({ request: r, attempt, index: i })
         }
         return { batchId: batch.id, items: out }
+      })
+    },
+    /** ★1130（老板拍板 **"驳回 ≠ 结束"**）：用户点「结束」= 放弃这条改动。
+     *  · 只对**已驳回**（rejected）的单开放 —— 别的相位各有自己的动作（撤回 / 取消 / 验收），
+     *    不在这里混，避免"一个按钮能改任何状态"。
+     *  · 幂等：已经结束过就原样返回原时刻，不刷新时间（历史事实不重写）。
+     *  · 主 agent 读需求单就能看到这个事实（`request.abandonedAt`），据此视为"用户不做了"。 */
+    abandon(requestId: number) {
+      return atomic(() => {
+        const r = req(requestId)
+        const a = latest(requestId)
+        if (!a || a.phase !== 'rejected') throw new Error(`只有「已驳回」的单可以结束；#${requestId} 现在是 ${a ? a.phase : '没有执行记录'}`)
+        const done = Number((r as any).abandonedAt) || 0
+        if (done) return { requestId, abandonedAt: done, already: true }
+        const at = Date.now()
+        markAbandoned.run(at, requestId)
+        return { requestId, abandonedAt: at, already: false }
+      })
+    },
+    /** ★1130：主 agent 重新派人做了 ⇒ 原单标"已重派 → #新单"（从"挂着"里收掉，历史链可追）。
+     *  同样只对已驳回的单开放；目标单必须存在且不是它自己。 */
+    markReworked(requestId: number, newRequestId: number) {
+      return atomic(() => {
+        const a = latest(requestId)
+        if (!a || a.phase !== 'rejected') throw new Error(`只有「已驳回」的单可以标记重派；#${requestId} 现在是 ${a ? a.phase : '没有执行记录'}`)
+        if (!get.get(newRequestId)) throw new Error(`重派目标不存在：#${newRequestId}`)
+        if (Number(requestId) === Number(newRequestId)) throw new Error('重派目标不能是它自己')
+        const r = req(requestId)
+        const done = Number((r as any).reworkedTo) || 0
+        if (done) return { requestId, reworkedTo: done, already: true }
+        markReworkedStmt.run(newRequestId, requestId)
+        return { requestId, reworkedTo: newRequestId, already: false }
       })
     },
     /** ★1128（施工单 09）：**撤回 = 一条账本事实**，三种情况严格区分：
@@ -1741,8 +1818,12 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
         .map(row => workspaceFor.get(Number(row.id))?.root)
         .filter((ws): ws is string => typeof ws === 'string' && ws.length > 0)
     },
-    /** Execution facts only. Not the UI's combined roster (which also includes member DMs). */
-    runningMembers() { return activeMembers.all() as Array<{ memberId: string; requestId: number; attemptId: number }> },
+    /** Execution facts only. Not the UI's combined roster (which also includes member DMs).
+     *  ★1130：带上 `title` —— 成员卡要在「运行中」后面显示 `#单号 任务名`（老板要求）。
+     *  标题是账本里 request 的原值，不在前端拼、也不从黑板反推。 */
+    runningMembers() { return activeMembers.all() as Array<{ memberId: string; requestId: number; attemptId: number; title: string }> },
+    /** ★1130：需求单标题（账本原值）—— 驳回通知按它说清"哪一单"。 */
+    requestTitle(requestId: number) { return String((requestTitleStmt.get(requestId) as any)?.title || '') },
     close() { db.close() },
   }
 }

@@ -27,7 +27,7 @@
  * 非 git 仓库 / 空仓库（没有任何提交）：返回 `plain`，调用方沿用原来的空目录沙箱 ——
  * 这是**结构事实的分支**，不是"失败就凑合"。
  */
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { procStartStamp } from './procIdentity.ts'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -73,7 +73,43 @@ export function runGit(args: string[], cwd?: string, env?: NodeJS.ProcessEnv): G
 
 const norm = (p: string) => path.resolve(p).replace(/\\/g, '/').toLowerCase()
 
-/** 这个目录是不是**一个 git 仓库的根**（不是随便一个子目录）。 */
+/** ★1130（实测：`session.list` 首次 15.8 秒，profile 里 62.5% 卡在 spawn ——
+ *  调用链 `session.list → readMemberActivity → teamV2HostFor → openTeamV2SessionHost →
+ *  sweepAttemptWorktrees → isGitRoot/runGit → execFileSync git`）：
+ *  **异步**版 git 调用。语义与 runGit 逐字一致（同样的 argv、同样的 code/out/err 三态），
+ *  只是不阻塞事件循环。凡是"清扫/善后/预热"这类**可以等**的场景都必须用它；
+ *  提交/交付那种"必须拿到结果才能继续"的同步路径保持 runGit（它们不在高频请求路径上）。
+ */
+export function runGitAsync(args: string[], cwd?: string, env?: NodeJS.ProcessEnv): Promise<GitRun> {
+  return new Promise(resolve => {
+    let done = false
+    const finish = (v: GitRun) => { if (!done) { done = true; resolve(v) } }
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn(GIT, args, {
+        cwd, windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        ...(env ? { env } : {}),
+      })
+    } catch (error: any) {
+      return finish({ code: 1, out: '', err: String(error?.message || error) })
+    }
+    let out = '', err = ''
+    child.stdout?.on('data', d => { out += String(d) })
+    child.stderr?.on('data', d => { err += String(d) })
+    child.on('error', (e: any) => finish({ code: 1, out, err: err + String(e?.message || e) }))
+    child.on('close', (code: number | null) => finish({ code: typeof code === 'number' ? code : 1, out, err }))
+  })
+}
+
+/** 这个目录是不是**一个 git 仓库的根**（不是随便一个子目录）。
+ *  ★1130：异步版给清扫用（同步版每次起一个 git 进程 100~500ms，扫十几个根就是几秒冻结）。 */
+export async function isGitRootAsync(root: string): Promise<boolean> {
+  const top = await runGitAsync(['-C', root, 'rev-parse', '--show-toplevel'])
+  if (top.code !== 0) return false
+  return norm(top.out.trim()) === norm(root)
+}
+
 export function isGitRoot(root: string): boolean {
   const top = runGit(['-C', root, 'rev-parse', '--show-toplevel'])
   if (top.code !== 0) return false
@@ -417,6 +453,21 @@ export function removeAttemptWorktree(input: { root: string; dir: string }): voi
   runGit(['-C', root, 'worktree', 'prune'])
 }
 
+/** 删掉一个 attempt 的 worktree（交付成功 / 用户确认之后调用）。
+ *  ★1130：异步版（清扫专用）—— 三步 git + 删目录全是阻塞操作，清扫路径不能堵事件循环。 */
+async function removeAttemptWorktreeAsync(input: { root: string; dir: string }): Promise<void> {
+  const root = path.resolve(input.root)
+  const dir = path.resolve(input.dir)
+  await runGitAsync(['-C', root, 'worktree', 'remove', '--force', dir])
+  if (fs.existsSync(dir)) {
+    /* `worktree remove` 在 Windows 上遇到 junction 子目录会留下残余（实测：调完目录还在）。
+       先摘链接再删 —— 顺序不能反，反了 rm 可能顺着链接清空主仓库的 node_modules。 */
+    dropDependencyLinks(dir)
+    try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* 仍有占用时留给启动清孤儿 */ }
+  }
+  await runGitAsync(['-C', root, 'worktree', 'prune'])
+}
+
 /**
  * 启动清扫：把 `.nis-attempts/*` 下**账本里已经不该留着**的 worktree 清掉。
  * `keep` 传当前仍需保留的目录（待核/运行中的单）—— 它们要留给人看现场。
@@ -434,6 +485,27 @@ export function sweepAttemptWorktrees(root: string, keep: Set<string>): string[]
     if (!dir.split(/[\\/]/).includes(ATTEMPT_DIR)) continue
     if (kept.has(norm(dir))) continue
     removeAttemptWorktree({ root, dir })
+    removed.push(dir)
+  }
+  return removed
+}
+
+/** ★1130：**异步**版启动清扫 —— 逻辑与上面逐字相同（同一个 keep 判据、同一批 git 命令），
+ *  只是每一步都 await 异步 git。它存在的理由：`session.list` 里首次打开团队会话会触发清扫，
+ *  同步版把主线程堵 15.8 秒（profile 实证 62.5% 卡在 spawn），前端所有 RPC 30s 超时。 */
+export async function sweepAttemptWorktreesAsync(root: string, keep: Set<string>): Promise<string[]> {
+  if (!(await isGitRootAsync(root))) return []
+  const listed = await runGitAsync(['-C', path.resolve(root), 'worktree', 'list', '--porcelain'])
+  if (listed.code !== 0) return []
+  const kept = new Set([...keep].map(norm))
+  const removed: string[] = []
+  for (const block of listed.out.split(/\r?\n\r?\n/)) {
+    const line = block.split(/\r?\n/).find(l => l.startsWith('worktree '))
+    if (!line) continue
+    const dir = line.slice('worktree '.length).trim()
+    if (!dir.split(/[\\/]/).includes(ATTEMPT_DIR)) continue
+    if (kept.has(norm(dir))) continue
+    await removeAttemptWorktreeAsync({ root, dir })
     removed.push(dir)
   }
   return removed

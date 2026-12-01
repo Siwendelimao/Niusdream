@@ -10,13 +10,19 @@ import path from 'node:path'
 const BACKEND_DIR = path.resolve(import.meta.dirname)
 export const BACKEND_ROOT = BACKEND_DIR
 
-export const DATA_ROOT = process.env.NIS_DATA_DIR
-  ? path.resolve(process.env.NIS_DATA_DIR)
-  : path.join(BACKEND_DIR, 'data')
+/** ★1130：环境变量只认**有实际内容**的值 —— 空串 / 纯空白一律视为"没设"。
+ *  踩过的坑：某次启动 NIS_DATA_DIR 被设成单个空格 " "，`cond ? a : b` 判它真值
+ *  ⇒ path.resolve(" ") 解析成 `backend\ `（末尾带空格）⇒ 整套数据（sessions/teams/logs，
+ *  实测 1068 个文件 / 105MB）全写进那个空格目录，还被打进安装包，
+ *  导致 `_verify_setup.mjs` 报「程序清单项无效：pack/backend/ /.rootpath-migrated.json」。 */
+function envDir(name: string): string {
+  const raw = String(process.env[name] ?? '').trim()
+  return raw ? path.resolve(raw) : ''
+}
 
-export const SKILLS_ROOT = process.env.NIS_SKILLS_DIR
-  ? path.resolve(process.env.NIS_SKILLS_DIR)
-  : path.join(BACKEND_DIR, 'skills')
+export const DATA_ROOT = envDir('NIS_DATA_DIR') || path.join(BACKEND_DIR, 'data')
+
+export const SKILLS_ROOT = envDir('NIS_SKILLS_DIR') || path.join(BACKEND_DIR, 'skills')
 
 /** 项目根（自我修改用）：backend 的父目录。开发态 = <旧dev仓库>；打包态为资源目录内（只读源码无意义，self-modify 工具集此时退化） */
 export const PROJECT_ROOT = path.resolve(BACKEND_DIR, '..')

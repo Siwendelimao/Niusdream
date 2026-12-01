@@ -98,8 +98,11 @@ function normalizeEffort(v: unknown): string | undefined {
   return s === '' ? undefined : s
 }
 /** 0910 三批②：成员模型能力档位（供主 agent 按任务难度匹配派活；auto=由系统按模型能力自动识别） */
-/** 成员数量上限（★1036：8 → 20，需求——「成员就是人」，同预设可以有多个人） */
-const MAX_MEMBERS = 20
+/** 成员数量上限（★1036：8 → 20，需求——「成员就是人」，同预设可以有多个人）
+ *  ★1129：**导出** —— 它是这个上限的**唯一真相**。前端不再自写数字：
+ *  `teams.list` 把它下发（`server.ts` 的 `case 'teams.list'`），前端只读。
+ *  改这里一处就够，前端界面分母/按钮可用性自动跟上。 */
+export const MAX_MEMBERS = 20
 /* ★1036（需求）：`maxInstances`（同一成员同时派几次）**这个机制取消** ——
    成员就是一个人，想要三个人就在成员列表里配 #1/#2/#3（各自独立上下文）。
    存量配置里 maxInstances>1 的，读取时按数量**展开成多条成员**（见 `normalizeMembers`），

@@ -125,6 +125,30 @@ const NETWORK_TEXT = [
   'other side closed', 'undici', 'upstream connect error', 'network is unreachable',
 ]
 
+/** ★1130（老板："原始错误 terminated 这是啥"）：常见英文网络错误 → 人话。
+ *  **只用于展示**（分类与重试判据仍只看 NETWORK_TEXT，不许被人话影响）。 */
+const NETWORK_PLAIN: Array<[RegExp, string]> = [
+  [/terminated/i, '连接被对端关闭（供应商网关或中间代理主动断的，不是你这边的问题）'],
+  [/socket hang up/i, '对端在回话之前把连接挂断了'],
+  [/econnreset|connection reset/i, '连接被重置（网络或代理把连接掐了）'],
+  [/etimedout|connection timeout/i, '连接超时（对方一直没响应）'],
+  [/econnrefused|connection refused/i, '对方拒绝连接（地址或端口不对）'],
+  [/enotfound|dns|name resolution/i, '域名解析失败（DNS 查不到这个地址）'],
+  [/premature close|other side closed|connection closed/i, '连接被提前关闭'],
+  [/fetch failed|undici/i, '请求库层面失败（通常是线路或 DNS 问题，不是接口返回的错误）'],
+]
+/** 把原始英文错误翻成人话；认不出返回空串（不编）。 */
+export function plainNetworkText(msg: string): string {
+  const s = String(msg || '')
+  for (const [re, text] of NETWORK_PLAIN) if (re.test(s)) return text
+  return ''
+}
+/** 原始错误里命中的那个英文词（给"「terminated」= …"用），认不出返回空串。 */
+export function rawNetworkToken(msg: string): string {
+  const s = String(msg || '').toLowerCase()
+  return NETWORK_TEXT.find(k => s.includes(k)) || ''
+}
+
 /**
  * 一次分类：同时回答"这是哪类错"和"要不要重试、几轮"。
  * 判决顺序：主动中止 → 有状态码（按码）→ 确定性名单 → 瞬时名单 → 网络形态 → 未知档。
@@ -264,12 +288,17 @@ export function failureHint(msg: string, mode: ErrMode = 'fatal', retries = 0): 
         full: `这一步没跑起来：**上游响应超时**（upstream timeout——请求发出去了，但迟迟没有响应）——${stop}。`
           + '① 这条消息重发通常就好；② 上下文很大时首 token 会慢，可先压缩历史再发；③ 换供应商/线路或换更快的模型。',
       }
-    case 'network':
+    case 'network': {
+      /* ★1130（老板："原始错误 terminated 这是啥"）：把常见英文网络错误**翻译成人话**放在括号里。
+         只在展示层用 —— 分类/重试判据一个字不动（那是行为，不能被人话影响）。 */
+      const plain = plainNetworkText(msg)
       return {
         short: '无状态码 · 网络中断（连接未建立）：检查网络/代理后重新发送。',
         full: `这一步没跑起来：**网络层中断，本次没有 HTTP 状态码**（连接被掐/超时/域名解析失败——请求没到达服务端，所以没有 40几/5xx 可显示）——${stop}。`
+          + (plain ? `「${rawNetworkToken(msg)}」= ${plain}。` : '')
           + '① 检查本机网络/代理/VPN；② 确认供应商域名可达；③ 重发这条消息即可。',
       }
+    }
     default:
       return {
         short: '请求没跑完：看原始报错详情，或换模型/稍后再试。',

@@ -43,10 +43,11 @@ test('intake, sidebar execution fact, versioned acceptance and restart on one le
     const queued = board.assign(b.id, 1, 'jo')
     assert.throws(() => board.assign(a.id, 1, 'other'), /already assigned/)
     assert.deepEqual(board.runningMembers(), [])
-    assert.throws(() => board.submit(a.id, initial.id, 'sha:old'), /invalid team attempt/)
+    assert.throws(() => board.submit(a.id, initial.id, 'sha:old'), /已经不是你看的那一版|invalid team attempt/)
     board.start(a.id, initial.id)
     assert.throws(() => board.start(b.id, queued.id), /already running/)
-    assert.deepEqual(board.runningMembers().map(row => ({ ...row })), [{ memberId: 'jo', requestId: a.id, attemptId: initial.id }])
+    /* ★1130：runningMembers 现在多带一个 title 供成员卡显示「#单号 任务名」—— 这里只核执行三要素 */
+    assert.deepEqual(board.runningMembers().map(row => ({ memberId: row.memberId, requestId: row.requestId, attemptId: row.attemptId })), [{ memberId: 'jo', requestId: a.id, attemptId: initial.id }])
     assert.throws(() => board.reviseAcceptance(a.id, 1, 'new criteria'), /Settle/)
     board.submit(a.id, initial.id, 'sha:old')
     assert.deepEqual(board.runningMembers(), [])
@@ -57,17 +58,17 @@ test('intake, sidebar execution fact, versioned acceptance and restart on one le
     board.start(a.id, retry.id)
     board.start(b.id, queued.id)
     assert.equal(board.runningMembers().length, 2)
-    assert.throws(() => board.verify(a.id, initial.id, 'sha:old', true, 'late'), /Stale/)
-    assert.throws(() => board.submit(a.id, queued.id, 'sha:wrong-request'), /Stale/)
+    assert.throws(() => board.verify(a.id, initial.id, 'sha:old', true, 'late'), /已经不是你看的那一版|Stale or invalid team attempt|Stale team request revision/)
+    assert.throws(() => board.submit(a.id, queued.id, 'sha:wrong-request'), /已经不是你看的那一版|Stale or invalid team attempt|Stale team request revision/)
     board.submit(a.id, retry.id, 'sha:new')
     board.verify(a.id, retry.id, 'sha:new', true, '3 checks passed')
     board.fail(b.id, queued.id, 'build process stopped with exit 1')
     const updated = board.reviseAcceptance(a.id, 1, 'Also verify narrow viewport', { messageId: 'msg-a2', quote: 'also check the narrow viewport' })
     assert.equal(updated.id, a.id)
     assert.equal(updated.revision, 2)
-    assert.throws(() => board.assign(a.id, 1, 'lin'), /Stale/)
+    assert.throws(() => board.assign(a.id, 1, 'lin'), /已经不是你看的那一版|Stale or invalid team attempt|Stale team request revision/)
     assert.equal(board.receive(first).revision, 2)
-    assert.throws(() => board.verify(a.id, retry.id, 'sha:new', true, 'again'), /Stale/)
+    assert.throws(() => board.verify(a.id, retry.id, 'sha:new', true, 'again'), /已经不是你看的那一版|Stale or invalid team attempt|Stale team request revision/)
     board.close()
     board = openTeamV2Ledger(file)
     assert.deepEqual(board.list().map(row => row.phase), ['received', 'failed'])
@@ -621,4 +622,44 @@ test('围栏差集扣减：deliveriesBetween 只返回窗口内别的单交付�
     assert.deepEqual(board.deliveriesBetween(windowEnd + 5000, windowEnd + 9000, b.attempt.id), [])
     assert.throws(() => board.deliveriesBetween(windowEnd, windowStart, b.attempt.id), /Invalid team delivery window/)
   } finally { board.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+/* ★1130（老板拍板"驳回 ≠ 结束"）：驳回后这单是**挂着**的 —— 只有用户点「结束」才算放弃，
+   主 agent 重新派人做之后原单标"已重派 → #新单"。两条事实分别落账，各自幂等。 */
+test('a rejected request stays pending until ended', () => {
+  const board = openTeamV2Ledger(':memory:')
+  try {
+    const [row] = board.receiveAndAssign('msg-reject', [{ messageId: 'msg-reject', partKey: 'p1', title: '驳回后处理', quote: 'q', acceptance: 'a', memberId: 'jo' }])
+    board.start(row.request.id, row.attempt.id)
+    board.submit(row.request.id, row.attempt.id, 'sha:reject')
+    board.verify(row.request.id, row.attempt.id, 'sha:reject', false, '用户驳回')
+    const pending = () => (board.page(null, 10).items.find(i => i.request.id === row.request.id)!.request) as any
+    assert.equal(board.list()[0].phase, 'rejected')
+    assert.equal(pending().abandonedAt ?? null, null, '刚驳回 = 挂着（还没结束）')
+    assert.equal(pending().reworkedTo ?? null, null)
+    /* 点「结束」→ 落放弃时刻；重复点不刷新（历史不重写） */
+    const first = board.abandon(row.request.id)
+    assert.ok(first.abandonedAt > 0)
+    assert.equal(board.abandon(row.request.id).abandonedAt, first.abandonedAt, '重复点结束幂等')
+    assert.equal(pending().abandonedAt, first.abandonedAt)
+  } finally { board.close() }
+})
+
+test('re-dispatch marks the rejected original as reworked, and only rejected ones qualify', () => {
+  const board = openTeamV2Ledger(':memory:')
+  try {
+    const [old] = board.receiveAndAssign('msg-old', [{ messageId: 'msg-old', partKey: 'p1', title: '旧单', quote: 'q', acceptance: 'a', memberId: 'jo' }])
+    board.start(old.request.id, old.attempt.id)
+    board.submit(old.request.id, old.attempt.id, 'sha:old')
+    board.verify(old.request.id, old.attempt.id, 'sha:old', false, '用户驳回')
+    const [fresh] = board.receiveAndAssign('msg-new', [{ messageId: 'msg-new', partKey: 'p1', title: '新单', quote: 'q', acceptance: 'a', memberId: 'lin' }])
+    board.markReworked(old.request.id, fresh.request.id)
+    const marked = (board.page(null, 10).items.find(i => i.request.id === old.request.id)!.request) as any
+    assert.equal(marked.reworkedTo, fresh.request.id, '原单指向新单（从"挂着"里收掉）')
+    assert.equal(board.markReworked(old.request.id, fresh.request.id).already, true, '重复标记幂等')
+    /* 不是"已驳回"的单不许打这两个标记（排队/执行中各有自己的动作） */
+    assert.throws(() => board.abandon(fresh.request.id), /已驳回/)
+    assert.throws(() => board.markReworked(fresh.request.id, old.request.id), /已驳回/)
+    assert.throws(() => board.markReworked(old.request.id, old.request.id), /自己|已驳回/)
+  } finally { board.close() }
 })

@@ -34,6 +34,17 @@ export function plainKey(p: ProviderConfig): string {
   if (!p.apiKey) return ''                                                   // 没配 key 是正常状态（多处靠这个判"未填"），不是错误
   const hit = plainKeyCache.get(p.id)
   if (hit !== undefined) return hit
+  /* ★1130（实测：冷启动第一次 `session.list` 7956ms，profile 里 22% 卡在 spawn，两条链都是
+     `plainKey → decryptKey → execFileSync powershell`）：
+     **未命中时优先走批量预热**（一次 PowerShell 解全部 dpapi 密文，实测 1.65 秒/20 把），
+     而不是在这里**逐把**同步解（单把 0.6~1.5 秒，被访问 N 把就是 N 次 spawn）。
+     这是同一条事实的两种取法，批量版才是正解；单条 decryptKey 只留给批量也拿不到的情况
+     （非 dpapi 前缀 / pwd 口令副本等，见 decryptKey 自己的分支）。 */
+  if (String(p.apiKey).startsWith(DPAPI_PREFIX)) {
+    warmRevealedCache()
+    const afterWarm = plainKeyCache.get(p.id)
+    if (afterWarm !== undefined) return afterWarm
+  }
   const r = decryptKey(p.apiKey)
   if (!r.ok) throw new Error(`供应商「${p.name || p.id}」的 API Key 解不开：${r.reason}`)
   plainKeyCache.set(p.id, r.key)
@@ -1070,11 +1081,25 @@ function applyRevealedResults(need: Array<{ sealed: string; name: string }>, res
   })
 }
 
-/** 同步预热（运行期热路径用：那时缓存基本已热，不会真的拉进程） */
+/** 同步预热（运行期热路径用：那时缓存基本已热，不会真的拉进程）
+ *  ★1130（主线程被堵 169s 的真凶之一，实测采样：38% 采样卡在 spawn）：
+ *  `revealKey` 在缓存未命中时会走到这里，而 `decryptDpapiBatch` 是 **execFileSync 起 PowerShell** ——
+ *  同步等子进程期间**整个后端事件循环停转**（Windows 上杀毒介入时单次可达数秒）。
+ *  旧实现还有一个放大器：**解不开的密文永远不进缓存** ⇒ 每个请求都重跑一次 PowerShell。
+ *  修法：解不开的记**负缓存**（60s 内不再重试），并把结果如实留痕 —— 不是藏起来，是不重复交学费。 */
+const revealFailAt = new Map<string, number>()
+const REVEAL_RETRY_MS = 60_000
 function warmRevealedCache(): void {
-  const need = needRevealWarm()
+  const now = Date.now()
+  const need = needRevealWarm().filter(n => now - (revealFailAt.get(n.sealed) || 0) > REVEAL_RETRY_MS)
   if (!need.length) return
-  applyRevealedResults(need, decryptDpapiBatch(need.map(n => n.sealed)))
+  const res = decryptDpapiBatch(need.map(n => n.sealed))
+  applyRevealedResults(need, res)
+  need.forEach((n, i) => {
+    if (res[i] && res[i].ok) return
+    revealFailAt.set(n.sealed, Date.now())
+    console.warn(`[providers] 「${n.name}」的密钥本机解不开：${String((res[i] && res[i].reason) || '未知原因')}（${REVEAL_RETRY_MS / 1000}s 内不再重试）`)
+  })
 }
 
 /** ★P114：**异步预热** —— 启动时调它，2~3 秒的子进程编译不再冻住整个后端。
@@ -1111,7 +1136,15 @@ export function revealKey(providerId: string): { apiKey: string; locked: boolean
   if (!p || !p.apiKey) return { apiKey: '', locked: false }
   const hit = revealedCache.get(p.apiKey)
   if (hit) return hit
-  if (String(p.apiKey).startsWith(DPAPI_PREFIX)) warmRevealedCache()
+  if (String(p.apiKey).startsWith(DPAPI_PREFIX)) {
+    /* ★1130（主线程被堵的真凶）：这里原来直接走**同步** warmRevealedCache（execFileSync 起 PowerShell），
+       而"解不开的密文"旧实现不进缓存 ⇒ 每个请求都重拉一次进程 ⇒ 连续冻结把事件循环堵到分钟级。
+       现在：①先记负缓存（60s 内不重试，见 warmRevealedCache）；②同时丢一个**异步**预热去补，
+       下一次请求就能命中缓存。请求路径不再无脑同步拉进程。 */
+    if (Date.now() - (revealFailAt.get(p.apiKey) || 0) < REVEAL_RETRY_MS) return { apiKey: '', locked: true }
+    void ensureProviderKeysWarmed()
+    warmRevealedCache()
+  }
   const after = revealedCache.get(p.apiKey)
   if (after) return after
   const r = decryptKey(p.apiKey)

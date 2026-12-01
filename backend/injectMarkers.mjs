@@ -166,6 +166,10 @@ export const INJECT_MARKERS = [
   { prefix: '【群聊插嘴', kind: 'group_interject', label: '群聊插嘴' },
   { prefix: '【目标模式', kind: 'goal', label: '目标模式' },
   { prefix: '【团队结算异常', kind: 'team_settle_error', label: '团队结算异常' },
+  /* ★1130（老板截图：这条内部指令直接露在正文里，还被画成蓝色用户气泡）：
+     【待验收】只是叫醒主 agent 去汇报"有几单在等你验收"，用户不需要念这段指令 ——
+     登记成注入段（label 空 = 不画段首），正文在投影里清空（见 server.ts 的 teamReturnPublicMessage）。 */
+  { prefix: '【待验收', kind: 'team_awaiting', label: '' },
 ]
 
 export const INJECTED_USER_PREFIXES = INJECT_MARKERS.map((x) => x.prefix)

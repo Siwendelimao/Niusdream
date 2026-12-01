@@ -99,7 +99,7 @@ test('reconcile old running records after known owner exit, without relaunching 
     assert.deepEqual(called, [next.id])
     assert.deepEqual(ledger.list().map(r => r.phase), ['interrupted', 'failed'])
     assert.match(ledger.attempts(a.id)[0].evidence!, /执行和产物未确认/)
-    assert.throws(() => ledger.submit(a.id, old.id, 'late'), /Stale/)
+    assert.throws(() => ledger.submit(a.id, old.id, 'late'), /已经不是你看的那一版|Stale or invalid team attempt/)
   } finally { f.close() }
 })
 

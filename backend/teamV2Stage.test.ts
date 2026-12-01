@@ -210,11 +210,15 @@ test('only a stopped execution reports its batch; bookkeeping commits report not
     assert.equal(reported().length, 0, '开工只是让批次离开“已停止”，不结算')
     ledger.submit(row.request.id, row.attempt.id, 'artifact:event')
     await settle()
-    /* ★1128c（复测 P0）：`submitted` 是中间态（自动验收还没出结论），不再驱动结算 ——
-       否则"成员交付一次"就发一张回归卡（实测一次派单被打回 3 次 = 3 张卡、主 agent 被叫 3 遍）。
-       只有真终态才报告受影响批次；"停在待验收等人"由验收分支显式结算（下面这行就是在模拟它）。 */
-    assert.deepEqual(reported(), [], '提交（中间态）不报告受影响批次')
-    assert.equal(ledger.settleStages([batchId]), 1, '显式结算（待验收等人）仍要出一次账')
+    /* ★1130（老板拍板 A：**交回就通知**）：这一批只有一单 ⇒ 交付那一刻整批就交回了，
+       必须当场结算并出回归卡。旧口径（等终态）的后果是：自动验收没过、停在待审时整批永远不通知，
+       用户点了通过才冒卡 —— 老板实测到的就是那个。
+       幂等没变：同一次尝试的 attemptKey 相同，之后无论通过/驳回都不会再出第二张卡（下面几行就在验这个）。 */
+    assert.deepEqual(reported(), [[batchId]], '整批交回 ⇒ 报告受影响批次（A 口径）')
+    /* 宿主收到这份"受影响批次"就会立刻调 settleStages（server.ts 的 settleStoppedBatches）——
+       测试里手动模仿这一步，验的是"报告→结算→一张卡"整条链。 */
+    assert.equal(ledger.settleStages([batchId]), 1, '宿主按报告结算 ⇒ 出一张回归卡')
+    assert.equal(ledger.stageTotals().settlements, 1, '交回即结算（一张回归卡）')
     const settlementId = ledger.stageSettlements(0, 10).items[0].settlementId
     ledger.checkFile(row.request.id, row.attempt.id, 'artifact:event', () => ({ kind: 'file-sha256', relativePath: 'a.txt', expected: 'x', actual: 'x', bytes: 1, outcome: 'matched' }))
     await settle()
@@ -229,6 +233,30 @@ test('only a stopped execution reports its batch; bookkeeping commits report not
     ledger.markStageReportDelivered(settlementId, 'msg-delivered')
     await settle()
     assert.equal(ledger.stageTotals().settlements, 1, '投递记账不触发结算')
+  } finally { ledger.close() }
+})
+
+/* ★1130（老板拍板 A）：**"交回就通知"不等于"交一单就通知"** —— 一批里必须每一单都交回来
+   （settleBatch 的判据：每单都有 attempt、且都不在 queued/running）才结算。这条测试把两个方向都钉住：
+   只交一单 ⇒ 0 张卡；整批交回 ⇒ 恰好 1 张卡。 */
+test('a batch settles only when every item is back (交回就通知，但交一单不算整批)', async () => {
+  const events: number[][] = []
+  const settle = () => new Promise(resolve => setImmediate(resolve))
+  const ledger = openTeamV2Ledger(':memory:', stopped => events.push(stopped))
+  try {
+    const [first, second] = ledger.receiveAndAssign('msg-pair', [task('甲', 'm1', 'msg-pair'), task('乙', 'm2', 'msg-pair')])
+    ledger.start(first.request.id, first.attempt.id)
+    ledger.start(second.request.id, second.attempt.id)
+    ledger.submit(first.request.id, first.attempt.id, 'artifact:first')
+    await settle()
+    assert.deepEqual(events.filter(list => list.length), [], '只交回一单：整批还没交回 ⇒ 不结算')
+    assert.equal(ledger.stageTotals().settlements, 0)
+    ledger.submit(second.request.id, second.attempt.id, 'artifact:second')
+    await settle()
+    assert.equal(events.filter(list => list.length).length, 1, '两单都交回 ⇒ 报告一次')
+    const batchId = (ledger.page(null, 10).items[0].request as { batchId: number }).batchId
+    assert.equal(ledger.settleStages([batchId]), 1, '整批交回 ⇒ 结算一次')
+    assert.equal(ledger.stageTotals().settlements, 1, '整批交回只出 1 张卡')
   } finally { ledger.close() }
 })
 

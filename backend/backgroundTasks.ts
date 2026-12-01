@@ -29,7 +29,7 @@ import { DATA_ROOT } from './paths.ts'
 import { loadJsonOrBackup, writeJsonAtomic } from './jsonStore.ts'
 import { resolveShellForCommand, writeTempCmdFile, writeTempPs1File, needsPsFile, bashExePath, pwshExePath, decodeOutput, type ShellKind } from './tools.ts'
 /* ★ 0922e：进程身份指纹工具（CIM + 2 秒容差）与「进程注册表」 */
-import { procStartStamp, sameStamp, snapshotProcesses } from './procIdentity.ts'
+import { procStartStamp, procStartStampAsync, sameStamp, snapshotProcesses, snapshotProcessesAsync } from './procIdentity.ts'
 import { procRegister, procEndByPid } from './processRegistry.ts'
 /* ★第十三轮：团队 V2 执行身份（开工边沿绑定 / 启动层取），带进进程 origin */
 import { teamAttemptOf } from './teamV2AttemptScope.ts'
@@ -156,6 +156,13 @@ function nextId(): string {
   return `bg_${Date.now().toString(36)}_${seq}`
 }
 
+/** ★1130：load() 里把「上次退出时还在跑」的任务**快照**（pid/指纹/子树）存这里，由
+ *  sweepOrphanBgProcesses 在启动后异步清理。
+ *  为什么存快照而不是任务 id：load() 必须当场把任务上的 pid 清掉（界面语义：已中断、无 pid），
+ *  清理要用的身份信息只有那一刻还完整 —— 存下来才不丢。 */
+type OrphanSnapshot = { taskId: string; pid: number; pidStart: string; tree: Array<{ pid: number; start: string; name: string }> }
+const pendingOrphanSweep: OrphanSnapshot[] = []
+
 function load(): void {
   if (loaded) return
   loaded = true
@@ -177,7 +184,19 @@ function load(): void {
         t.error = '应用退出导致中断'
         t.finishedAt = t.finishedAt || Date.now()
         loadDirty = true
-        killOrphanProcess(t)
+        /* ★1130（实测主线程被堵 20526ms）：孤儿清理**不再在这里同步做**。
+           原实现在 load() 里直接 killOrphanProcess —— 它对每个成员 spawnSync 起 PowerShell 查 CIM
+           （0.3~10 秒/次），启动时有几个残留任务就把事件循环堵 20 秒，前端所有 RPC(30s)
+           一起超时（老板实测：需求单"读取中 → 读取失败"、上下文胶囊空白、成员面板数值为空）。
+           现在只把身份快照记下来（纯内存），由 sweepOrphanBgProcesses() 在启动后异步扫。 */
+        if (t.pid) {
+          pendingOrphanSweep.push({
+            taskId: String(t.task_id),
+            pid: Number(t.pid),
+            pidStart: String(t.pidStart || ''),
+            tree: Array.isArray(t.tree) ? t.tree : [],
+          })
+        }
         t.pid = undefined
         t.pidStart = undefined
         t.tree = undefined
@@ -200,22 +219,30 @@ function load(): void {
 
 /* sameStamp 已搬到 procIdentity.ts（0922e） */
 
-/** spawn 成功后立刻记下身份指纹（拿不到就不记 —— 不记指纹=下次不杀，安全方向） */
+/** spawn 成功后立刻记下身份指纹（拿不到就不记 —— 不记指纹=下次不杀，安全方向）
+ *  ★1130：改**异步**。原来同步查 CIM（0.3~10 秒）⇒ bg_start / 起任务那条 RPC 白等一下、
+ *  期间整站其它 RPC 一起排不上（实测就是这条把主线程堵住的其中一处）。 */
 function stampPidIdentity(t: BgTask): void {
   if (!t.pid || process.platform !== 'win32') return
-  const stamp = procStartStamp(t.pid)
-  if (!stamp) { console.warn(`[bg] 拿不到 pid ${t.pid} 的创建时间，本次不记身份指纹`); return }
-  t.pidStart = stamp
-  persist()
+  const pid = t.pid
+  void procStartStampAsync(pid).then(stamp => {
+    if (!stamp) { console.warn(`[bg] 拿不到 pid ${pid} 的创建时间，本次不记身份指纹`); return }
+    t.pidStart = stamp
+    persist()
+  }).catch(() => { /* 记不上指纹不致命：下次启动按"身份不明"跳过清理（安全方向） */ })
 }
 
-/** 上次中断任务的残留进程清理：**逐个成员**做身份校验，只在匹配时动手 */
-function killOrphanProcess(t: BgTask): void {
-  const root = Number(t.pid)
+/** 上次中断任务的残留进程清理：**逐个成员**做身份校验，只在匹配时动手。
+ *  ★1130：改成**异步**（procStartStampAsync / spawn 版 taskkill）—— 原来每个成员 spawnSync 一次
+ *  PowerShell，启动时连续几次就把事件循环堵 20 秒。语义一字没变：仍逐个校验指纹、
+ * 指纹不符（pid 复用）一律不杀、查不了（null）也不杀。
+ *  调用点：sweepOrphansAsync()（启动后异步扫），不再在 load() 里同步跑。 */
+async function killOrphanProcess(snap: OrphanSnapshot): Promise<void> {
+  const root = Number(snap.pid)
   if (!root || process.platform !== 'win32') return
   /* ★ 0922e：优先用 spawn 后采样的子树名单（外层 shell 已死、内层还活着的情况全靠它）；
      没有名单（旧数据）时退回"只有根"的老行为。 */
-  const members = Array.isArray(t.tree) && t.tree.length ? t.tree : [{ pid: root, start: String(t.pidStart || ''), name: '' }]
+  const members = snap.tree.length ? snap.tree : [{ pid: root, start: String(snap.pidStart || ''), name: '' }]
   let killed = 0
   let mismatch = 0
   let gone = 0
@@ -223,17 +250,37 @@ function killOrphanProcess(t: BgTask): void {
     const pid = Number(m.pid)
     if (!pid) continue
     const was = String(m.start || '')
-    const now = procStartStamp(pid)
-    if (!now) { gone += 1; continue }
+    const now = await procStartStampAsync(pid)
+    if (now === '') { gone += 1; continue }
+    /* null = 查不了身份（PowerShell 失败/超时）⇒ 不许动手（与同步版同一口径）。 */
+    if (now === null) { mismatch += 1; continue }
     if (!sameStamp(was, now)) { mismatch += 1; continue }
-    try {
-      spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, timeout: 10000 })
-      killed += 1
-    } catch { /* ignore */ }
+    await new Promise<void>(resolve => {
+      try {
+        const c = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true })
+        const timer = setTimeout(() => { try { c.kill() } catch { /* 已退出 */ }; resolve() }, 10000)
+        c.on('error', () => { clearTimeout(timer); resolve() })
+        c.on('close', () => { clearTimeout(timer); resolve() })
+      } catch { resolve() }
+    })
+    killed += 1
   }
   if (killed) console.log(`[bg] 已清理上次中断任务的残留进程树：${killed} 个（${members.map((m) => m.pid).join(',')}；已退出 ${gone}，身份不符跳过 ${mismatch}）`)
-  else if (mismatch) console.warn(`[bg] 残留进程清理：${mismatch} 个身份不符（pid 已被复用）已跳过；已退出 ${gone}`)
+  else if (mismatch) console.warn(`[bg] 残留进程清理：${mismatch} 个身份不符或查不了（pid 已被复用）已跳过；已退出 ${gone}`)
   else console.warn(`[bg] 残留进程清理：pid ${root} 及其子孙都已退出（无需处理）`)
+}
+
+/** ★1130：启动后**异步**扫一遍"上次退出时还在跑"的任务，清理残留进程树。
+ *  不阻塞任何 RPC —— 这是它存在的全部理由（旧实现在 load() 里同步做，把主线程堵 20 秒）。 */
+export async function sweepOrphanBgProcesses(): Promise<void> {
+  load()
+  if (!pendingOrphanSweep.length) return
+  const snaps = pendingOrphanSweep.splice(0, pendingOrphanSweep.length)
+  for (const snap of snaps) {
+    try { await killOrphanProcess(snap) } catch (e: any) {
+      console.warn(`[bg] 残留清理异常（任务 ${snap.taskId}，不影响其它任务）：`, String(e?.message || e))
+    }
+  }
 }
 
 /* ── ★ 0922e：子树采样 ──
@@ -245,8 +292,8 @@ const TREE_MAX = 32
 /* snapshotProcesses 已搬到 procIdentity.ts（0922e） */
 
 /** 采 rootPid 的整棵子树（含自身，BFS，最多 TREE_MAX 个成员） */
-function sampleTree(rootPid: number): { pid: number; start: string; name: string }[] {
-  const list = snapshotProcesses()
+async function sampleTreeAsync(rootPid: number): Promise<{ pid: number; start: string; name: string }[]> {
+  const list = await snapshotProcessesAsync()
   const kids = new Map<number, { pid: number; ppid: number; name: string; start: string }[]>()
   for (const p of list) {
     const arr = kids.get(p.ppid) || []
@@ -286,19 +333,22 @@ function trackTree(t: BgTask, delays: number[] = [400, 1200, 2500]): void {
   const root = Number(t.pid)
   if (!root || process.platform !== 'win32') return
   let round = 0
-  const tick = () => {
+  /* ★1130：采样改**异步**（snapshotProcessesAsync）—— 同步版每次枚举全系统进程要 1~5 秒，
+     3 轮就是十几秒主线程冻结（起一个后台任务就把整站卡住，与"启动堵 20 秒"是同一类病）。
+     每轮 await 完再排下一轮，耗时不变但不再阻塞事件循环。 */
+  const tick = async () => {
     try {
       if (t.status !== 'background' && t.status !== 'paused') return
-      const found = sampleTree(root)
-      if (found.length) {
+      const found = await sampleTreeAsync(root)
+      if (found.length && (t.status === 'background' || t.status === 'paused')) {
         const merged = mergeMembers(t.tree, found)
         if (merged.length !== (Array.isArray(t.tree) ? t.tree.length : 0)) { t.tree = merged; persist() }
       }
     } catch { /* ignore */ }
     round += 1
-    if (round < delays.length) { const h = setTimeout(tick, delays[round] - delays[round - 1]); h.unref?.() }
+    if (round < delays.length) { const h = setTimeout(() => void tick(), delays[round] - delays[round - 1]); h.unref?.() }
   }
-  const h0 = setTimeout(tick, delays[0])
+  const h0 = setTimeout(() => void tick(), delays[0])
   h0.unref?.()
 }
 

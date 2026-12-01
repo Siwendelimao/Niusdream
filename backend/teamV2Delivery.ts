@@ -52,8 +52,12 @@ export type TeamReturnMember = {
   /** 复验自己失败时的**真实状态**（model-error / invalid-output / stale）——如实暴露，
    *  既不冒充"复验通过"，也不阻断结算（★1129 验收第 ⑤ 条）。成功出意见时这个字段不出现。 */
   reviewError?: string
+  /** ★1130（老板要求"加一个需用户审核"）：这一单正停在「等你验收」。
+   *  判据是账本原值 `phase === 'submitted'`（提交了还没人判），不是从 result/reason 反推。
+   *  计数用 report.pendingCount，前端照旧只渲染。 */
+  pendingReview?: boolean
 }
-export type TeamReturnReport = { okCount: number; failCount: number; members: TeamReturnMember[] }
+export type TeamReturnReport = { okCount: number; failCount: number; members: TeamReturnMember[]; pendingCount?: number }
 
 /** 阶段 → 卡上的一句话结论（唯一映射；见上面的规则说明） */
 export function stageReturnResult(phase: StagePhase): TeamReturnResult {

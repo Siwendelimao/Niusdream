@@ -17,7 +17,28 @@ function inventory(dir, prefix = '', result = {}) {
   }
   return result
 }
-export function promoteDist(staged, live) {
+/** ★1130：备份轮转 —— 只保留最近 keep 份（含刚生成的那份）。
+ *  原来 promoteDist 每次成功都留一份 `dist.bak-<时间戳>` 当回滚点，但从不清理：
+ *  实测 10/18 起 43 天堆了 166 份完整备份 / 6.74 GB（每次约 38MB）。
+ *  回滚点留最近 2 份足够（出问题退回上一版），再老的没有任何用处。 */
+function pruneBackups(live, keep) {
+  const dir = path.dirname(live)
+  const base = path.basename(live)
+  let entries = []
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
+  const olds = []
+  for (const e of entries) {
+    if (!e.isDirectory() || !e.name.startsWith(base + '.bak-')) continue
+    const full = path.join(dir, e.name)
+    try { olds.push({ full, mtime: fs.statSync(full).mtimeMs }) } catch { /* 并发删掉了，忽略 */ }
+  }
+  olds.sort((a, b) => b.mtime - a.mtime)          // 新 → 旧
+  for (const old of olds.slice(Math.max(1, keep))) {
+    try { fs.rmSync(old.full, { recursive: true, force: true }) } catch { /* 被占用就下次再清 */ }
+  }
+}
+
+export function promoteDist(staged, live, keepBackups = 2) {
   validateDist(staged)
   const backup = live + '.bak-' + Date.now()
   let moved = false
@@ -26,6 +47,7 @@ export function promoteDist(staged, live) {
     fs.renameSync(staged,live)
     validateDist(live)
     // Keep the previous working build as a recovery point, never delete it before success.
+    pruneBackups(live, keepBackups)
     return backup
   } catch(e) {
     if (moved) {
