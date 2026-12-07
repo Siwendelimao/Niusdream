@@ -38,8 +38,43 @@ export { AssistantMessageEventStream, normalizeContext }
 /* 各协议的流函数：上游按子路径分发，这里统一成带协议名的明确别名 */
 export { stream as openaiCompletionsStream } from '@earendil-works/pi-ai/api/openai-completions'
 export { stream as openaiResponsesStream } from '@earendil-works/pi-ai/api/openai-responses'
-export { stream as anthropicMessagesStream } from '@earendil-works/pi-ai/api/anthropic-messages'
-export { stream as googleGeminiStream } from '@earendil-works/pi-ai/api/google-generative-ai'
+import { stream as anthropicStream } from '@earendil-works/pi-ai/api/anthropic-messages'
+import { stream as googleStream, streamSimple as googleBudgetStream } from '@earendil-works/pi-ai/api/google-generative-ai'
+
+// Wire formats are model capabilities, not properties of a gateway or its URL.
+const adaptiveClaude = new Set(['claude-sonnet-5-5', 'claude-opus-5-5'])
+
+export function anthropicMessagesStream(
+  model: Parameters<typeof anthropicStream>[0],
+  ctx: Parameters<typeof anthropicStream>[1],
+  options?: Parameters<typeof anthropicStream>[2],
+  effort?: string | null,
+) {
+  if (!effort || !model.reasoning) return anthropicStream(model, ctx, options)
+  const configured = adaptiveClaude.has(model.id.toLowerCase())
+    ? { ...model, compat: { ...model.compat, forceAdaptiveThinking: true } }
+    : model
+  return anthropicStream(configured, ctx, {
+    ...options, thinkingEnabled: true, effort: effort === 'low' || effort === 'medium' ? effort : 'high',
+  })
+}
+
+export function googleGeminiStream(
+  model: Parameters<typeof googleStream>[0],
+  ctx: Parameters<typeof googleStream>[1],
+  options?: Omit<NonNullable<Parameters<typeof googleStream>[2]>, 'toolChoice' | 'thinking'>,
+  effort?: string | null,
+) {
+  if (!effort || !model.reasoning) return googleStream(model, ctx, options)
+  const level = effort === 'low' || effort === 'medium' ? effort : 'high'
+  // The SDK's budget path owns each Gemini 2.5 model's token budgets.
+  if (/^gemini-2\.5-(?:pro|flash)(?:-|$)/i.test(model.id)) {
+    return googleBudgetStream(model, ctx, { ...options, reasoning: level })
+  }
+  return googleStream(model, ctx, {
+    ...options, thinking: { enabled: true, level: level === 'low' ? 'LOW' : level === 'medium' ? 'MEDIUM' : 'HIGH' },
+  })
+}
 
 /* 类型（编译期消失，零运行时成本） */
 export type { AgentMessage, AgentEvent, BeforeToolCallContext, AgentTool } from '@earendil-works/pi-agent-core'

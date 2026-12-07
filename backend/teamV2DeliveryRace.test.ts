@@ -43,8 +43,8 @@ if (childAt >= 0) {
   const dir = process.argv[childAt + 1]
   const root = process.argv[childAt + 2]
   const at = Number(process.argv[childAt + 3])
-  setTimeout(() => {
-    const result: WorktreeDelivery = deliverWorktree({ dir, root })
+  setTimeout(async () => {
+    const result: WorktreeDelivery = await deliverWorktree({ dir, root })
     process.stdout.write('RESULT:' + JSON.stringify(result) + '\n')
     process.exit(0)
   }, Math.max(0, at - Date.now()))
@@ -66,16 +66,16 @@ async function raceDeliver(dir: string, root: string, at: number): Promise<Workt
   return JSON.parse(line.slice('RESULT:'.length)) as WorktreeDelivery
 }
 
-function twoWorktrees(root: string) {
+async function twoWorktrees(root: string) {
   const dir1 = join(root, '.nis-attempts', '1')
   const dir2 = join(root, '.nis-attempts', '2')
-  assert.equal(createAttemptWorktree({ root, dir: dir1 }).kind, 'worktree')
-  assert.equal(createAttemptWorktree({ root, dir: dir2 }).kind, 'worktree')
+  assert.equal((await createAttemptWorktree({ root, dir: dir1 })).kind, 'worktree')
+  assert.equal((await createAttemptWorktree({ root, dir: dir2 })).kind, 'worktree')
   return { dir1, dir2 }
 }
 
-function cleanup(root: string, ...dirs: string[]) {
-  for (const dir of dirs) { try { removeAttemptWorktree({ root, dir }) } catch { /* 已删/没建 */ } }
+async function cleanup(root: string, ...dirs: string[]) {
+  for (const dir of dirs) { try { await removeAttemptWorktree({ root, dir }) } catch { /* 已删/没建 */ } }
   rmSync(root, { recursive: true, force: true })
 }
 
@@ -83,7 +83,7 @@ function cleanup(root: string, ...dirs: string[]) {
 if (childAt < 0) {
 test('不同文件并发交付：两个都成功，产物都在，不留 index.lock', async () => {
   const root = repoFixture()
-  const { dir1, dir2 } = twoWorktrees(root)
+  const { dir1, dir2 } = await twoWorktrees(root)
   try {
     fs.writeFileSync(join(dir1, 'one.txt'), 'one\n')
     fs.writeFileSync(join(dir2, 'two.txt'), 'two\n')
@@ -94,14 +94,14 @@ test('不同文件并发交付：两个都成功，产物都在，不留 index.l
     assert.equal(fs.readFileSync(join(root, 'one.txt'), 'utf8'), 'one\n')
     assert.equal(fs.readFileSync(join(root, 'two.txt'), 'utf8'), 'two\n')
     assert.equal(fs.existsSync(join(root, '.git', 'index.lock')), false, '交付不许在项目根留下 index.lock')
-  } finally { cleanup(root, dir1, dir2) }
+  } finally { await cleanup(root, dir1, dir2) }
 })
 
 test('同一文件、不同内容并发交付：每一轮都恰好一个成功，项目根必须是成功那一份（不许静默覆盖）', async () => {
   /* 并发结果不确定 ⇒ 单跑一次不算证据。跑 6 轮，每轮都是全新仓库。 */
   for (let round = 0; round < 6; round++) {
     const root = repoFixture()
-    const { dir1, dir2 } = twoWorktrees(root)
+    const { dir1, dir2 } = await twoWorktrees(root)
     try {
       /* 两单都"新建"同一个文件，内容不同 —— 谁先落地谁就是项目根的事实，另一个必须被判冲突。 */
       fs.writeFileSync(join(dir1, 'shared.txt'), 'from-attempt-1\n')
@@ -114,7 +114,7 @@ test('同一文件、不同内容并发交付：每一轮都恰好一个成功�
       assert.equal(content, winners[0] === 'att1' ? 'from-attempt-1\n' : 'from-attempt-2\n',
         `第 ${round + 1} 轮：项目根内容必须等于报告成功的那一份：` + JSON.stringify({ winners, content }))
       assert.equal(fs.existsSync(join(root, '.git', 'index.lock')), false, '交付不许在项目根留下 index.lock')
-    } finally { cleanup(root, dir1, dir2) }
+    } finally { await cleanup(root, dir1, dir2) }
   }
 })
 
@@ -130,7 +130,7 @@ test('同一文件、不同内容并发交付：每一轮都恰好一个成功�
    做二次判定（脆弱的补丁）—— 两条都不该自己拍。这里如实钉住现状，让失败理由可见。 */
 test('同一文件、相同内容并发交付（跨进程）：两个都成功 —— 内容相同，任何一方落地都等于交付目的达成', async () => {
   const root = repoFixture()
-  const { dir1, dir2 } = twoWorktrees(root)
+  const { dir1, dir2 } = await twoWorktrees(root)
   try {
     fs.writeFileSync(join(dir1, 'same.txt'), 'identical\n')
     fs.writeFileSync(join(dir2, 'same.txt'), 'identical\n')
@@ -141,6 +141,6 @@ test('同一文件、相同内容并发交付（跨进程）：两个都成功 �
     assert.equal(fs.readFileSync(join(root, 'same.txt'), 'utf8'), 'identical\n', '项目根内容必须就是那唯一一份')
     const failed = [r1, r2].filter(r => !r.ok) as Array<{ ok: false; reason: string }>
     if (failed.length) assert.match(failed[0].reason, /already exists in working directory/, '失败理由必须是"目标已存在"，不许是别的问题')
-  } finally { cleanup(root, dir1, dir2) }
+  } finally { await cleanup(root, dir1, dir2) }
 })
 }

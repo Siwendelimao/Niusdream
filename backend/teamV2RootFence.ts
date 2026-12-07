@@ -85,7 +85,23 @@ export function diffRootTrees(root: string, before: string, after: string): Root
     const file = parts[i + 1]
     i++
     if (!file) continue
+    /* ★1146（真机实测抓到的假告警，脚本 _live_team2 复现）：
+       NIS **自己的运行目录**不能算"项目根的变化" ——
+       `.nis-attempts/` 是各单的工作树（交付成功后被清理 ⇒ 差集里变成 deleted），
+       `.nis-history/` 是内部变更留痕。它们本来该由项目 .gitignore 忽略，但
+       **新建的仓库/没写 .gitignore 的项目没有这一条** ⇒ 一单交付清理工作树，其它所有在跑的单
+       都会收到一条 error「项目根有文件变化，可能是越界写入」——纯噪音，还会让人误判成员绕过隔离。
+       这里是硬排除：内部目录是 NIS 的实现细节，不是项目内容，不该依赖用户配 .gitignore。 */
+    if (isInternalRuntimePath(file)) continue
     changes.push({ path: file, status: st.startsWith('A') ? 'added' : st.startsWith('D') ? 'deleted' : 'modified' })
   }
   return { kind: 'diff', changes }
+}
+
+/** NIS 自己的运行目录/临时产物 —— 既不算项目内容，也不该进围栏差集与交付清单。 */
+export function isInternalRuntimePath(p: string): boolean {
+  const s = String(p || '').replace(/\\/g, '/').replace(/^\.\//, '')
+  return s === '.nis-attempts' || s.startsWith('.nis-attempts/')
+    || s === '.nis-history' || s.startsWith('.nis-history/')
+    || s === '.nis' || s.startsWith('.nis/')
 }

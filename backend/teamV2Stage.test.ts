@@ -210,15 +210,19 @@ test('only a stopped execution reports its batch; bookkeeping commits report not
     assert.equal(reported().length, 0, '开工只是让批次离开“已停止”，不结算')
     ledger.submit(row.request.id, row.attempt.id, 'artifact:event')
     await settle()
-    /* ★1130（老板拍板 A：**交回就通知**）：这一批只有一单 ⇒ 交付那一刻整批就交回了，
-       必须当场结算并出回归卡。旧口径（等终态）的后果是：自动验收没过、停在待审时整批永远不通知，
-       用户点了通过才冒卡 —— 老板实测到的就是那个。
-       幂等没变：同一次尝试的 attemptKey 相同，之后无论通过/驳回都不会再出第二张卡（下面几行就在验这个）。 */
-    assert.deepEqual(reported(), [[batchId]], '整批交回 ⇒ 报告受影响批次（A 口径）')
+    /* ★1140（老板重新拍板，推翻 ★1130 的"交回就通知"）：**交付不结算**。
+       口径：只有真终态（accepted / rejected / failed / interrupted / cancelled）才出简报，
+       交付后要等自动验收跑完再一起出。上面那条 `★1130` 的场景（自动验收没过、停在待审时整批不通知）
+       现在由"终态结算 + 验收分支显式结算"覆盖，不再靠"交付即结算"抢时间。 */
+    assert.deepEqual(reported(), [], '交付不结算（等验收结论）')
+    assert.equal(ledger.stageTotals().settlements, 0, '交付后还没有简报')
+    ledger.verify(row.request.id, row.attempt.id, 'artifact:event', true, '自动验收：通过', 'delivery')
+    await settle()
+    assert.deepEqual(reported(), [[batchId]], '终态（通过）⇒ 报告受影响批次并结算一次')
     /* 宿主收到这份"受影响批次"就会立刻调 settleStages（server.ts 的 settleStoppedBatches）——
        测试里手动模仿这一步，验的是"报告→结算→一张卡"整条链。 */
     assert.equal(ledger.settleStages([batchId]), 1, '宿主按报告结算 ⇒ 出一张回归卡')
-    assert.equal(ledger.stageTotals().settlements, 1, '交回即结算（一张回归卡）')
+    assert.equal(ledger.stageTotals().settlements, 1, '终态结算（一张回归卡）')
     const settlementId = ledger.stageSettlements(0, 10).items[0].settlementId
     ledger.checkFile(row.request.id, row.attempt.id, 'artifact:event', () => ({ kind: 'file-sha256', relativePath: 'a.txt', expected: 'x', actual: 'x', bytes: 1, outcome: 'matched' }))
     await settle()
@@ -227,19 +231,16 @@ test('only a stopped execution reports its batch; bookkeeping commits report not
       { status: 'opinion', providerId: 'p', model: 'm', usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }, opinion: { status: 'supported', summary: 's' } })
     await settle()
     assert.equal(ledger.stageTotals().settlements, 1, 'C 记账不触发结算：' + JSON.stringify(events))
-    ledger.verify(row.request.id, row.attempt.id, 'artifact:event', true, '人工验收')
-    await settle()
-    assert.equal(ledger.stageTotals().settlements, 1, 'submitted→accepted 不产生新结算（同一次尝试只结算一次）')
     ledger.markStageReportDelivered(settlementId, 'msg-delivered')
     await settle()
     assert.equal(ledger.stageTotals().settlements, 1, '投递记账不触发结算')
   } finally { ledger.close() }
 })
 
-/* ★1130（老板拍板 A）：**"交回就通知"不等于"交一单就通知"** —— 一批里必须每一单都交回来
-   （settleBatch 的判据：每单都有 attempt、且都不在 queued/running）才结算。这条测试把两个方向都钉住：
-   只交一单 ⇒ 0 张卡；整批交回 ⇒ 恰好 1 张卡。 */
-test('a batch settles only when every item is back (交回就通知，但交一单不算整批)', async () => {
+/* ★1140（老板重新拍板）：**交付不结算，终态才结算** —— 一批里每一单都必须走到终态
+   （accepted / rejected / failed / interrupted / cancelled）才结算一次。
+   这条测试钉两个方向：只交了一单 ⇒ 0 张卡；两单都终态 ⇒ 恰好 1 张卡。 */
+test('a batch settles only when every item reaches a terminal phase (交付不结算)', async () => {
   const events: number[][] = []
   const settle = () => new Promise(resolve => setImmediate(resolve))
   const ledger = openTeamV2Ledger(':memory:', stopped => events.push(stopped))
@@ -249,14 +250,19 @@ test('a batch settles only when every item is back (交回就通知，但交一�
     ledger.start(second.request.id, second.attempt.id)
     ledger.submit(first.request.id, first.attempt.id, 'artifact:first')
     await settle()
-    assert.deepEqual(events.filter(list => list.length), [], '只交回一单：整批还没交回 ⇒ 不结算')
+    assert.deepEqual(events.filter(list => list.length), [], '只交回一单：还没有结论 ⇒ 不结算')
     assert.equal(ledger.stageTotals().settlements, 0)
-    ledger.submit(second.request.id, second.attempt.id, 'artifact:second')
+    ledger.verify(first.request.id, first.attempt.id, 'artifact:first', true, '自动验收：通过', 'delivery')
     await settle()
-    assert.equal(events.filter(list => list.length).length, 1, '两单都交回 ⇒ 报告一次')
+    /* 终态边沿会把这个批次报给宿主（让它去判"整批到底能不能结算"），
+       但 `settleBatch` 会因为第二单还在跑而不落结算 —— 所以这里看的是**结算数**，不是报告数。 */
+    assert.equal(ledger.stageTotals().settlements, 0, '一单终态、另一单还在跑 ⇒ 整批未终结 ⇒ 不结算')
+    ledger.submit(second.request.id, second.attempt.id, 'artifact:second')
+    ledger.verify(second.request.id, second.attempt.id, 'artifact:second', true, '自动验收：通过', 'delivery')
+    await settle()
     const batchId = (ledger.page(null, 10).items[0].request as { batchId: number }).batchId
-    assert.equal(ledger.settleStages([batchId]), 1, '整批交回 ⇒ 结算一次')
-    assert.equal(ledger.stageTotals().settlements, 1, '整批交回只出 1 张卡')
+    assert.equal(ledger.settleStages([batchId]), 1, '整批终态 ⇒ 结算一次（报告可以来多次，结算只落一次）')
+    assert.equal(ledger.stageTotals().settlements, 1, '整批只出 1 张卡')
   } finally { ledger.close() }
 })
 

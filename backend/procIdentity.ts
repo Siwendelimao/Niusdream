@@ -97,6 +97,35 @@ export function procCmdlineOf(pid: number): { state: 'absent' } | { state: 'unkn
   } catch { return { state: 'unknown' } }
 }
 
+/** ★1133：`procCmdlineOf` 的**异步**版（同一句查询、同样三态）——
+ *  团队结算前核验（`drained`）/ 人工确认放行（`confirmRecovery`）都用它：
+ *  同步版每次 spawnSync 起一次 PowerShell（0.3~10 秒），几个 pid 就把事件循环按住十几秒
+ *  —— 正是"成员交完之后整块界面卡住、点重试才好"的那类现场。 */
+export function procCmdlineOfAsync(pid: number): Promise<{ state: 'absent' } | { state: 'unknown' } | { state: 'found'; cmdline: string }> {
+  if (PROBE_DISABLED) return Promise.resolve({ state: 'unknown' })
+  if (!Number.isInteger(pid) || pid <= 0) return Promise.resolve({ state: 'unknown' })
+  return new Promise(resolve => {
+    let done = false
+    const finish = (v: { state: 'absent' } | { state: 'unknown' } | { state: 'found'; cmdline: string }) => { if (!done) { done = true; resolve(v) } }
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn(PS_EXE, ['-NoProfile', '-NonInteractive', '-Command',
+        `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($p) { [string]$p.CommandLine } else { '__NIS_ABSENT__' }`],
+        { windowsHide: true })
+    } catch { return finish({ state: 'unknown' }) }
+    let out = ''
+    const timer = setTimeout(() => { try { child.kill() } catch { /* 已退出 */ } ; finish({ state: 'unknown' }) }, 10000)
+    child.stdout?.on('data', d => { out += String(d) })
+    child.on('error', () => { clearTimeout(timer); finish({ state: 'unknown' }) })
+    child.on('close', (code: number | null) => {
+      clearTimeout(timer)
+      if (code !== 0) return finish({ state: 'unknown' })
+      const v = out.trim()
+      finish(v === '__NIS_ABSENT__' ? { state: 'absent' } : { state: 'found', cmdline: v })
+    })
+  })
+}
+
 /** 命令行比对口径：只压空白、去掉首尾（路径/参数本身大小写敏感，不做小写化）。 */
 export function sameCmdline(a: string, b: string): boolean {
   const norm = (s: string) => String(s || '').trim().replace(/\s+/g, ' ')

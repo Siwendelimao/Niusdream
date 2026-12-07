@@ -1,9 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import http from 'node:http'
-import { openaiResponsesStream as stream } from './agentCompat.ts'
-import { legacyStream } from './agentCompat.ts'
-import { toTranscriptCtx } from './agentCompat.ts'
+import { openaiResponsesStream as stream, openaiCompletionsStream as legacyStream, toTranscriptCtx } from './agentCompat.ts'
 import { buildResponsesRequest, parseResponsesReply } from './responsesProtocol.ts'
 
 const message = (text: string) => ({ id: 'msg_1', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] })

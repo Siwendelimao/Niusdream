@@ -28,7 +28,8 @@
  * 这是**结构事实的分支**，不是"失败就凑合"。
  */
 import { execFileSync, spawn } from 'node:child_process'
-import { procStartStamp } from './procIdentity.ts'
+import { procStartStampAsync } from './procIdentity.ts'
+import { isInternalRuntimePath } from './teamV2RootFence.ts'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -146,14 +147,14 @@ export type WorktreeInit =
   | { kind: 'failed'; reason: string }
 
 /** 已跟踪文件的未提交改动：用 git 自己的补丁搬过去（不用 copy —— 行尾转换会把整棵树标脏）。 */
-function applyTrackedDelta(root: string, dir: string): { patched: number; warnings: string[] } {
-  const diff = runGit(['-C', root, 'diff', '--binary', 'HEAD'])
+async function applyTrackedDelta(root: string, dir: string): Promise<{ patched: number; warnings: string[] }> {
+  const diff = await runGitAsync(['-C', root, 'diff', '--binary', 'HEAD'])
   if (diff.code !== 0) return { patched: 0, warnings: ['git diff HEAD 失败：' + diff.err.trim().slice(0, 200)] }
   if (!diff.out.trim()) return { patched: 0, warnings: [] }
   const patchFile = path.join(os.tmpdir(), `nis-team-base-${process.pid}-${Date.now()}.patch`)
   try {
     fs.writeFileSync(patchFile, diff.out, 'utf8')
-    const applied = runGit(['-C', dir, 'apply', '--binary', patchFile])
+    const applied = await runGitAsync(['-C', dir, 'apply', '--binary', patchFile])
     if (applied.code !== 0) {
       /* 补丁打不上 = 种子不完整 ⇒ 明确失败，不让成员在一份缺件的代码上干活。 */
       return { patched: 0, warnings: ['未提交改动打不进工作树：' + (applied.err.trim() || applied.out.trim()).slice(0, 300)] }
@@ -165,26 +166,37 @@ function applyTrackedDelta(root: string, dir: string): { patched: number; warnin
 }
 
 /** 未跟踪但没被忽略的文件（新模块/文档/一次性脚本）：逐个 copy，成员必须看得到。 */
-function copyUntracked(root: string, dir: string): { copied: number; warnings: string[] } {
-  const listed = runGit(['-C', root, 'ls-files', '-z', '--others', '--exclude-standard'])
+async function copyUntracked(root: string, dir: string): Promise<{ copied: number; warnings: string[] }> {
+  const listed = await runGitAsync(['-C', root, 'ls-files', '-z', '--others', '--exclude-standard'])
   const warnings: string[] = []
   if (listed.code !== 0) return { copied: 0, warnings: ['git ls-files --others 失败：' + listed.err.trim().slice(0, 200)] }
+  /* ★1133（老板："成员交完之后完全不会遇到堵塞"）：这一步要搬**上千个**未跟踪文件
+     （实测本项目 2237 个），原来用 `statSync + copyFileSync` 同步复制 —— 建一次工作树就把
+     事件循环按住好几秒（日志实测"工作树就绪"距派单 8~17 秒）。改成异步 IO：
+     并发上限 8（够快，又不会把磁盘/句柄打爆）。语义不变：逐个文件、失败只记不中断。 */
+  const rels = listed.out.split('\0').filter(Boolean).filter(rel => rel.split(/[\\/]/)[0] !== ATTEMPT_DIR)
   let copied = 0
-  for (const rel of listed.out.split('\0').filter(Boolean)) {
-    if (rel.split(/[\\/]/)[0] === ATTEMPT_DIR) continue
-    const src = path.join(root, rel)
-    let stat: fs.Stats
-    try { stat = fs.statSync(src) } catch { continue }
-    if (!stat.isFile()) continue
-    const dst = path.join(dir, rel)
-    try {
-      fs.mkdirSync(path.dirname(dst), { recursive: true })
-      fs.copyFileSync(src, dst)
-      copied++
-    } catch (error) {
-      if (warnings.length < 10) warnings.push(`${rel}：${String((error as Error)?.message || error).slice(0, 120)}`)
+  const CONCURRENCY = 8
+  let cursor = 0
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const idx = cursor++
+      if (idx >= rels.length) return
+      const rel = rels[idx]
+      const src = path.join(root, rel)
+      const dst = path.join(dir, rel)
+      try {
+        const stat = await fs.promises.stat(src)
+        if (!stat.isFile()) continue
+        await fs.promises.mkdir(path.dirname(dst), { recursive: true })
+        await fs.promises.copyFile(src, dst)
+        copied++
+      } catch (error) {
+        if (warnings.length < 10) warnings.push(`${rel}：${String((error as Error)?.message || error).slice(0, 120)}`)
+      }
     }
   }
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, rels.length || 1) }, () => worker()))
   return { copied, warnings }
 }
 
@@ -209,15 +221,15 @@ function linkDependencies(root: string, dir: string): { links: string[]; warning
 }
 
 /** 把种子提交成 worktree 的一个 commit —— 交付时以它为界，只拿成员的改动。 */
-function commitBaseline(dir: string): { sha: string | null; warning?: string } {
-  const added = runGit(['-C', dir, 'add', '-A'])
+async function commitBaseline(dir: string): Promise<{ sha: string | null; warning?: string }> {
+  const added = await runGitAsync(['-C', dir, 'add', '-A'])
   if (added.code !== 0) return { sha: null, warning: 'git add -A（种子）失败：' + added.err.trim().slice(0, 200) }
-  const committed = runGit([
+  const committed = await runGitAsync([
     '-C', dir, '-c', 'user.name=nis-team', '-c', 'user.email=nis-team@local',
     'commit', '-q', '--allow-empty', '--no-verify', '-m', BASELINE_MSG,
   ])
   if (committed.code !== 0) return { sha: null, warning: 'baseline commit 失败：' + (committed.err.trim() || committed.out.trim()).slice(0, 300) }
-  const head = runGit(['-C', dir, 'rev-parse', 'HEAD'])
+  const head = await runGitAsync(['-C', dir, 'rev-parse', 'HEAD'])
   if (head.code !== 0) return { sha: null, warning: '读 baseline sha 失败：' + head.err.trim().slice(0, 200) }
   return { sha: head.out.trim() }
 }
@@ -226,24 +238,24 @@ function commitBaseline(dir: string): { sha: string | null; warning?: string } {
  * 为一个 attempt 建独立工作树，并把主工作区的当前内容种进去（提交成 baseline）。
  * 返回 kind='plain' 时调用方应沿用普通目录（非 git 仓库/无提交）。
  */
-export function createAttemptWorktree(input: { root: string; dir: string }): WorktreeInit {
+export async function createAttemptWorktree(input: { root: string; dir: string }): Promise<WorktreeInit> {
   const root = path.resolve(input.root)
   const dir = path.resolve(input.dir)
-  if (!isGitRoot(root)) return { kind: 'plain', dir, reason: '项目根不是 git 仓库根' }
-  if (runGit(['-C', root, 'rev-parse', '--verify', 'HEAD']).code !== 0) return { kind: 'plain', dir, reason: 'git 仓库还没有任何提交' }
+  if (!(await isGitRootAsync(root))) return { kind: 'plain', dir, reason: '项目根不是 git 仓库根' }
+  if ((await runGitAsync(['-C', root, 'rev-parse', '--verify', 'HEAD'])).code !== 0) return { kind: 'plain', dir, reason: 'git 仓库还没有任何提交' }
   /* 目标必须是空的/不存在的：worktree add 不接受一个已存在的目录。 */
   try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* 删不掉时 add 会自己报错，不在这里吞 */ }
-  const add = runGit(['-C', root, 'worktree', 'add', '--detach', dir, 'HEAD'])
+  const add = await runGitAsync(['-C', root, 'worktree', 'add', '--detach', dir, 'HEAD'])
   if (add.code !== 0) return { kind: 'failed', reason: 'git worktree add 失败：' + add.err.trim().slice(0, 400) }
 
-  const delta = applyTrackedDelta(root, dir)
-  const untracked = copyUntracked(root, dir)
-  const linked = linkDependencies(root, dir)
+  const delta = await applyTrackedDelta(root, dir)
+  const untracked = await copyUntracked(root, dir)
+  const linked = await linkDependencies(root, dir)
   const warnings = [...delta.warnings, ...untracked.warnings, ...linked.warnings]
-  const baseline = commitBaseline(dir)
+  const baseline = await commitBaseline(dir)
   if (!baseline.sha) {
     /* 没有 baseline = 交付时无法把"成员的改动"和"种子"分开 ⇒ 这一单不能开工（宁可失败也不瞎交付）。 */
-    removeAttemptWorktree({ root, dir })
+    await removeAttemptWorktree({ root, dir })
     return { kind: 'failed', reason: baseline.warning || 'worktree 基线提交失败' }
   }
   writeBaseline(dir, baseline.sha)
@@ -251,11 +263,11 @@ export function createAttemptWorktree(input: { root: string; dir: string }): Wor
 }
 
 /** worktree 里相对 baseline 有变化的文件（交付前给日志/卡片用）。 */
-export function worktreeChangedFiles(dir: string): string[] {
+export async function worktreeChangedFiles(dir: string): Promise<string[]> {
   const baseline = readBaseline(dir)
   if (!baseline) return []
-  runGit(['-C', dir, 'add', '-A'])
-  const r = runGit(['-C', dir, 'diff', '--cached', '--name-only', baseline])
+  await runGitAsync(['-C', dir, 'add', '-A'])
+  const r = await runGitAsync(['-C', dir, 'diff', '--cached', '--name-only', baseline])
   if (r.code !== 0) return []
   return r.out.split('\n').map(s => s.trim()).filter(Boolean)
 }
@@ -280,18 +292,16 @@ export type WorktreeDelivery =
 const DELIVER_LOCK_WAIT_MS = 15000
 const DELIVER_LOCK_POLL_MS = 50
 
-function sleepSync(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-}
+const sleep = (ms: number): Promise<void> => new Promise<void>(resolve => setTimeout(resolve, ms))
 
-function deliverLockPath(root: string): string {
-  const r = runGit(['-C', root, 'rev-parse', '--git-path', 'nis-deliver.lock'])
+async function deliverLockPath(root: string): Promise<string> {
+  const r = await runGitAsync(['-C', root, 'rev-parse', '--git-path', 'nis-deliver.lock'])
   if (r.code !== 0) throw new Error('git rev-parse --git-path 失败：' + r.err.trim().slice(0, 200))
   return path.resolve(root, r.out.trim())
 }
 
-function acquireDeliverLock(root: string): { release: () => void } {
-  const lockPath = deliverLockPath(root)
+async function acquireDeliverLock(root: string): Promise<{ release: () => void }> {
+  const lockPath = await deliverLockPath(root)
   const release = () => { try { fs.rmSync(lockPath, { force: true }) } catch { /* 释放失败不影响交付结果 */ } }
   const grab = (): boolean => {
     try {
@@ -310,14 +320,14 @@ function acquireDeliverLock(root: string): { release: () => void } {
     if (Date.now() - started > DELIVER_LOCK_WAIT_MS) {
       throw new Error(`另一个进程正在向这个项目根交付（锁 ${lockPath} 超过 ${DELIVER_LOCK_WAIT_MS / 1000} 秒未释放），本次交付未执行`)
     }
-    sleepSync(DELIVER_LOCK_POLL_MS)
+    await sleep(DELIVER_LOCK_POLL_MS)
     if (grab()) return { release }
     /* 每 2 秒确认一次持有者是否还活着：只有**确认已死/查不到**才清锁。 */
     if (Date.now() - lastProbe >= 2000) {
       lastProbe = Date.now()
       let holder: number | null = null
       try { holder = Number(String(fs.readFileSync(lockPath, 'utf8')).trim()) || null } catch { holder = null }
-      const stamp = holder && Number.isSafeInteger(holder) && holder > 0 ? procStartStamp(holder) : ''
+      const stamp = holder && Number.isSafeInteger(holder) && holder > 0 ? await procStartStampAsync(holder) : ''
       if (stamp === '') {   /* '' = 确实查无此进程；null/非空都不算死 */
         try { fs.rmSync(lockPath, { force: true }) } catch { /* 清不掉就继续等 */ }
       }
@@ -329,16 +339,31 @@ function acquireDeliverLock(root: string): { release: () => void } {
  * 把 worktree 的改动（相对 baseline）交付回主工作区。
  * **先 check 再 apply**：check 不写盘 —— 冲突时主仓库一个字节都不动，worktree 留着给人看。
  */
-export function deliverWorktree(input: { dir: string; root: string }): WorktreeDelivery {
+export async function deliverWorktree(input: { dir: string; root: string }): Promise<WorktreeDelivery> {
   const dir = path.resolve(input.dir)
   const root = path.resolve(input.root)
   const baseline = readBaseline(dir)
   if (!baseline) return { ok: false, reason: '工作树没有基线记录（不是本进程创建的，或基线提交丢失）；不交付', files: [] }
-  const added = runGit(['-C', dir, 'add', '-A'])
+  const added = await runGitAsync(['-C', dir, 'add', '-A'])
   if (added.code !== 0) return { ok: false, reason: 'git add -A 失败：' + added.err.trim().slice(0, 300), files: [] }
-  const names = runGit(['-C', dir, 'diff', '--cached', '--name-only', baseline])
+  const names = await runGitAsync(['-C', dir, 'diff', '--cached', '--name-only', baseline])
   if (names.code !== 0) return { ok: false, reason: 'git diff 失败：' + names.err.trim().slice(0, 300), files: [] }
   let files = names.out.split('\n').map(s => s.trim()).filter(Boolean)
+  /* ★1146（真机实测：交付清单里混进了 `.nis-history/changes.json`）：
+     NIS 自己的运行目录不是"成员交付的产物"，不进清单、也不该被 apply 回项目根。
+     与 `teamV2RootFence.isInternalRuntimePath` 同一口径（唯一实现）。
+     ⚠️ ★1149b（复测抓到的第二个坑）：**光从清单里剔不够** —— 后面的补丁是
+     `git diff --cached` 从**索引**生成的，索引里还躺着这些内部文件 ⇒ apply 时它们在 #1 落地，
+     后面几单就报 `交付冲突：.nis-history/changes.json: already exists`（真机 31f7d0b2 的 #2/#3 就这么挂的）。
+     所以与"共享档案"同一套处理：从索引摘回 HEAD（mixed reset，只动索引、工作树内容不动）。 */
+  const internalDropped = files.filter(rel => isInternalRuntimePath(rel))
+  if (internalDropped.length) {
+    for (const rel of internalDropped) {
+      const reset = await runGitAsync(['-C', dir, 'reset', '-q', 'HEAD', '--', rel])
+      if (reset.code !== 0) throw new Error('摘除内部文件 ' + rel + ' 失败：' + reset.err.trim().slice(0, 200))
+    }
+    files = files.filter(rel => !internalDropped.includes(rel))
+  }
   if (!files.length) return { ok: true, files: [] }
   /* ★1128（老板点出的真问题）：共享档案（NIS-notes.md）有改动 ⇒ 从本次交付里剔除，
      项目根那份一个字都不动，并把"谁改过"如实带回给调用方报警。文件仍留在成员的工作树里，现场可查。 */
@@ -348,7 +373,7 @@ export function deliverWorktree(input: { dir: string; root: string }): WorktreeD
        索引里还躺着这份改动，apply 照样会把它写进项目根（实测踩到）。
        所以把它们从索引快照摘回 HEAD（mixed reset：只动索引，工作树内容不动 ⇒ 成员那份仍在现场可查）。 */
     for (const rel of sharedSkipped) {
-      const reset = runGit(['-C', dir, 'reset', '-q', 'HEAD', '--', rel])
+      const reset = await runGitAsync(['-C', dir, 'reset', '-q', 'HEAD', '--', rel])
       if (reset.code !== 0) throw new Error('摘除共享档案 ' + rel + ' 失败：' + reset.err.trim().slice(0, 200))
     }
     files = files.filter(rel => !sharedSkipped.includes(rel))
@@ -366,7 +391,7 @@ export function deliverWorktree(input: { dir: string; root: string }): WorktreeD
      后写的覆盖前面的；而内容相同的两份本来应该都算成功，锁外判定却会让第二个白跑一次 already exists。
      锁的语义见 acquireDeliverLock（排队等、只在确认持有者已死时清陈旧锁、超时明确失败）。 */
   let lock: { release: () => void }
-  try { lock = acquireDeliverLock(root) } catch (error) {
+  try { lock = await acquireDeliverLock(root) } catch (error) {
     return { ok: false, reason: '交付未执行：' + String((error as Error)?.message || error).slice(0, 300), files, sharedSkipped }
   }
   let patchFile = ''
@@ -385,26 +410,26 @@ export function deliverWorktree(input: { dir: string; root: string }): WorktreeD
         /* 用 git 自己算内容指纹：core.autocrlf=true 时项目根那份是 CRLF、工作树是 LF，
            直接比字节会把"内容相同"误判成不同（实测：相同内容的两份交付因此有一个白跑 already exists）。
            hash-object --path 让两边走**同一套**行尾/过滤器规则，比的是 git 眼里的内容。 */
-        const hashIn = (base: string) => runGit(['-C', base, 'hash-object', '--path', rel, path.join(base, rel)]).out.trim()
-        const hDir = hashIn(dir), hRoot = hashIn(root)
+        const hashIn = async (base: string) => (await runGitAsync(['-C', base, 'hash-object', '--path', rel, path.join(base, rel)])).out.trim()
+        const hDir = await hashIn(dir), hRoot = await hashIn(root)
         if (!hDir || hDir !== hRoot) continue
         /* 摘出本次交付：基线里已有的文件用 reset 还原索引条目；**新增文件**在基线里不存在，
            reset 必然报 pathspec 不匹配（实测：内容相同的两份新文件因此仍会有一个白跑 already exists），
            这种情况用 git rm --cached 把索引条目摘掉（工作树内容不动）。 */
-        const inBaseline = runGit(['-C', dir, 'cat-file', '-e', 'HEAD:' + rel]).code === 0
+        const inBaseline = (await runGitAsync(['-C', dir, 'cat-file', '-e', 'HEAD:' + rel])).code === 0
         const drop = inBaseline
-          ? runGit(['-C', dir, 'reset', '-q', 'HEAD', '--', rel])
-          : runGit(['-C', dir, 'rm', '-q', '--cached', '--force', '--', rel])
+          ? await runGitAsync(['-C', dir, 'reset', '-q', 'HEAD', '--', rel])
+          : await runGitAsync(['-C', dir, 'rm', '-q', '--cached', '--force', '--', rel])
         if (drop.code === 0) identical.push(rel)
       } catch { /* 读不出来就当"不确定"，交给 git apply 去判（不在这里擅自剔掉） */ }
     }
     if (identical.length) {
-      const rest = runGit(['-C', dir, 'diff', '--cached', '--name-only', baseline])
+      const rest = await runGitAsync(['-C', dir, 'diff', '--cached', '--name-only', baseline])
       files = rest.code === 0 ? rest.out.split('\n').map(s => s.trim()).filter(Boolean) : files
       /* 全部都已经在项目根且内容一致 ⇒ 没有任何东西需要 apply，直接算交付成功。 */
       if (!files.length) return { ok: true, files: identical, sharedSkipped }
     }
-    const diff = runGit(['-C', dir, 'diff', '--cached', '--binary', baseline])
+    const diff = await runGitAsync(['-C', dir, 'diff', '--cached', '--binary', baseline])
     if (diff.code !== 0) return { ok: false, reason: 'git diff 失败：' + diff.err.trim().slice(0, 300), files, sharedSkipped }
     patchFile = path.join(os.tmpdir(), `nis-team-deliver-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.patch`)
     fs.writeFileSync(patchFile, diff.out, 'utf8')
@@ -412,11 +437,11 @@ export function deliverWorktree(input: { dir: string; root: string }): WorktreeD
        而种子会把主工作区的未跟踪文件（用户正在写的新文档/新模块）一起带进工作树 ——
        成员改这类文件时，主仓库 index 里没有它，--3way 必然报 "does not exist in index"（真实仓库实测）。
        普通 apply 直接按上下文补到工作区：上下文匹配就成、不匹配就失败（就是冲突），语义更准。 */
-    const check = runGit(['-C', root, 'apply', '--check', '--binary', patchFile])
+    const check = await runGitAsync(['-C', root, 'apply', '--check', '--binary', patchFile])
     if (check.code !== 0) {
       return { ok: false, reason: '交付冲突（主工作区已被同时改动）：' + (check.err.trim() || check.out.trim()).slice(0, 500), files, sharedSkipped }
     }
-    const applied = runGit(['-C', root, 'apply', '--binary', patchFile])
+    const applied = await runGitAsync(['-C', root, 'apply', '--binary', patchFile])
     if (applied.code !== 0) {
       return { ok: false, reason: 'git apply 失败：' + (applied.err.trim() || applied.out.trim()).slice(0, 500), files, sharedSkipped }
     }
@@ -439,23 +464,10 @@ function dropDependencyLinks(dir: string): void {
   }
 }
 
-/** 删掉一个 attempt 的 worktree（交付成功 / 用户确认之后调用）。 */
-export function removeAttemptWorktree(input: { root: string; dir: string }): void {
-  const root = path.resolve(input.root)
-  const dir = path.resolve(input.dir)
-  runGit(['-C', root, 'worktree', 'remove', '--force', dir])
-  if (fs.existsSync(dir)) {
-    /* `worktree remove` 在 Windows 上遇到 junction 子目录会留下残余（实测：调完目录还在）。
-       先摘链接再删 —— 顺序不能反，反了 rm 可能顺着链接清空主仓库的 node_modules。 */
-    dropDependencyLinks(dir)
-    try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* 仍有占用时留给启动清孤儿 */ }
-  }
-  runGit(['-C', root, 'worktree', 'prune'])
-}
-
 /** 删掉一个 attempt 的 worktree（交付成功 / 用户确认之后调用）。
- *  ★1130：异步版（清扫专用）—— 三步 git + 删目录全是阻塞操作，清扫路径不能堵事件循环。 */
-async function removeAttemptWorktreeAsync(input: { root: string; dir: string }): Promise<void> {
+ *  ★1133：**只有这一个实现**（异步）—— 原来还有一份 `removeAttemptWorktreeAsync` 供清扫用，
+ *  同一个动作两套函数必然漂移；现在三步 git + 删目录都是异步，交付路径和清扫路径共用它。 */
+export async function removeAttemptWorktree(input: { root: string; dir: string }): Promise<void> {
   const root = path.resolve(input.root)
   const dir = path.resolve(input.dir)
   await runGitAsync(['-C', root, 'worktree', 'remove', '--force', dir])
@@ -468,32 +480,15 @@ async function removeAttemptWorktreeAsync(input: { root: string; dir: string }):
   await runGitAsync(['-C', root, 'worktree', 'prune'])
 }
 
+/* ★1133：`removeAttemptWorktreeAsync` 已删 —— 与 `removeAttemptWorktree` 逐字相同，同一个动作不留两套。 */
+
 /**
  * 启动清扫：把 `.nis-attempts/*` 下**账本里已经不该留着**的 worktree 清掉。
  * `keep` 传当前仍需保留的目录（待核/运行中的单）—— 它们要留给人看现场。
+ * ★1133：**只有这一个实现**（异步）—— 原来同步/异步各一份，逻辑逐字相同；
+ *  `session.list` 首次打开团队会话会触发清扫，同步版实测把主线程堵 15.8 秒。
  */
-export function sweepAttemptWorktrees(root: string, keep: Set<string>): string[] {
-  if (!isGitRoot(root)) return []
-  const listed = runGit(['-C', path.resolve(root), 'worktree', 'list', '--porcelain'])
-  if (listed.code !== 0) return []
-  const kept = new Set([...keep].map(norm))
-  const removed: string[] = []
-  for (const block of listed.out.split(/\r?\n\r?\n/)) {
-    const line = block.split(/\r?\n/).find(l => l.startsWith('worktree '))
-    if (!line) continue
-    const dir = line.slice('worktree '.length).trim()
-    if (!dir.split(/[\\/]/).includes(ATTEMPT_DIR)) continue
-    if (kept.has(norm(dir))) continue
-    removeAttemptWorktree({ root, dir })
-    removed.push(dir)
-  }
-  return removed
-}
-
-/** ★1130：**异步**版启动清扫 —— 逻辑与上面逐字相同（同一个 keep 判据、同一批 git 命令），
- *  只是每一步都 await 异步 git。它存在的理由：`session.list` 里首次打开团队会话会触发清扫，
- *  同步版把主线程堵 15.8 秒（profile 实证 62.5% 卡在 spawn），前端所有 RPC 30s 超时。 */
-export async function sweepAttemptWorktreesAsync(root: string, keep: Set<string>): Promise<string[]> {
+export async function sweepAttemptWorktrees(root: string, keep: Set<string>): Promise<string[]> {
   if (!(await isGitRootAsync(root))) return []
   const listed = await runGitAsync(['-C', path.resolve(root), 'worktree', 'list', '--porcelain'])
   if (listed.code !== 0) return []
@@ -505,8 +500,10 @@ export async function sweepAttemptWorktreesAsync(root: string, keep: Set<string>
     const dir = line.slice('worktree '.length).trim()
     if (!dir.split(/[\\/]/).includes(ATTEMPT_DIR)) continue
     if (kept.has(norm(dir))) continue
-    await removeAttemptWorktreeAsync({ root, dir })
+    await removeAttemptWorktree({ root, dir })
     removed.push(dir)
   }
   return removed
 }
+
+/* ★1133：同步/异步两份清扫与删除函数已合并成上面那一个实现（同一个动作只留一套口径）。 */

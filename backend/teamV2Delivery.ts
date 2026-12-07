@@ -2,7 +2,7 @@ import type { StagePhase, StageStanding } from './teamV2Stage.ts'
 import type { ReviewExecution } from './teamV2Reviewer.ts'
 
 /** One settled attempt as the brief renders it. Facts only — the brief never invents a verdict. */
-export type StageBriefItem = { title: string; memberId: string; phase: StagePhase; recoveryChecked: boolean; autoVerified?: boolean; review?: { status: 'supported' | 'concerns' | 'insufficient'; summary: string } | null }
+export type StageBriefItem = { title: string; memberId: string; phase: StagePhase; recoveryChecked: boolean; autoVerified?: boolean; review?: { status: 'supported' | 'concerns' | 'insufficient'; summary: string } | null; /** ★1142：失败原因原文（账本 evidence），简报照抄给主 agent 看 */ failureReason?: string | null }
 export type StageBriefInput = {
   settlementId: number
   authorizingMessageId: string
@@ -52,6 +52,10 @@ export type TeamReturnMember = {
   /** 复验自己失败时的**真实状态**（model-error / invalid-output / stale）——如实暴露，
    *  既不冒充"复验通过"，也不阻断结算（★1129 验收第 ⑤ 条）。成功出意见时这个字段不出现。 */
   reviewError?: string
+  /** ★1150（老板："这一块加上本轮结算"）：这一单的真实执行用量（账本 attempt_usage 按 request 归属）。
+   *  后端记过什么就给什么：`calls` 是这一单的记账条数，`total` = 输入+输出（缺回执的条目不并进来）。
+   *  没有记录 ⇒ 字段不出现（不补 0、不估算）。 */
+  spend?: { calls: number; withReceipt: number; total: number; input: number; output: number; cacheRead: number; cacheWrite: number }
   /** ★1130（老板要求"加一个需用户审核"）：这一单正停在「等你验收」。
    *  判据是账本原值 `phase === 'submitted'`（提交了还没人判），不是从 result/reason 反推。
    *  计数用 report.pendingCount，前端照旧只渲染。 */
@@ -128,6 +132,13 @@ export function buildStageBrief(input: StageBriefInput): { text: string; needsRe
     const state = item.phase === 'accepted' && item.autoVerified ? '已通过（自动验收 · 硬判据）' : STAGE_PHASE_LABEL[item.phase]
     if (state === undefined) throw new Error('Unknown team attempt phase in brief')
     lines.push(`· ${item.title}（${item.memberId}）：${state}${item.phase === 'interrupted' && !item.recoveryChecked ? ' · 待人工核对' : ''}`)
+    /* ★1142（老板："触发直接判失败，并且汇报时主 agent 也知道原因"）：
+       失败原因**原文**跟着这一行走 —— 主 agent 拿到简报就能直接向用户复述，
+       不用再去翻账本/成员会话（实测 #5 那次，主 agent 只能说"文件不存在"，说不出成员其实做不了）。
+       只在失败/驳回/中断时附，通过的单不塞证据（避免简报变噪音）。 */
+    if ((item.phase === 'failed' || item.phase === 'rejected' || item.phase === 'interrupted') && item.failureReason) {
+      lines.push(`   ↳ 原因：${item.failureReason}`)
+    }
     /* ★1124（老板选 A）：C 的意见只**附带**给人看，绝不改相位 —— 也别把它写成"结论"。 */
     if (item.review) {
       const label = { supported: 'AI 复验：证据支持', concerns: 'AI 复验：有疑虑', insufficient: 'AI 复验：证据不足' }[item.review.status]

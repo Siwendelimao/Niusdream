@@ -490,6 +490,37 @@ export function unifiedDiff(before: string, after: string, opts?: { ctx?: number
   return lines.length ? lines.join('\n') : ''
 }
 
+/** ★1204（老板）：**给"相对路径"反查它在历史变更里真实的绝对路径**。
+ *
+ * 为什么要它（真机）：AI 在正文里写 `docs/x.md`，用户点开要定位到真实文件。
+ * 现有两条基准（内存写入记录、会话工作区）都不够：
+ *   · 内存记录重启即丢 ⇒ "昨天能点、今天打不开"；
+ *   · 跨盘文件（工作区在 C:、项目在 D:）用工作区拼永远是错的。
+ * 而历史变更里存着**写那一刻的真实落点**：工作区内是相对路径，跨盘时 `path.relative` 返回的
+ * 就是绝对路径（见 snapshotFile）—— 这份记录**落盘**，重启仍在。
+ *
+ * 纪律：只认**唯一命中**（多个不同绝对路径都以前缀匹配 ⇒ 返回 null，交给上层如实报"找不到"，
+ * 绝不在几个位置里挑一个）。`sessionId` 给了就只认本会话的记录，防串会话。
+ */
+export function changePathForRelative(workDir: string, raw: string, sessionId?: string): string | null {
+  const input = String(raw || '').trim()
+  if (!input || path.isAbsolute(input)) return null
+  const want = path.normalize(input).replace(/\\/g, '/').replace(/^[.][/]/, '').toLowerCase()
+  if (!want) return null
+  const hits = new Set<string>()
+  for (const c of loadChanges(workDir)) {
+    if (c.kind !== 'file' || !c.relPath) continue
+    if (sessionId && c.sessionId && c.sessionId !== sessionId) continue
+    const relPosix = String(c.relPath).replace(/\\/g, '/')
+    const abs = resolveChangePath(workDir, c.relPath).replace(/\\/g, '/')
+    const lower = abs.toLowerCase()
+    if (lower.endsWith('/' + want) || lower === want) hits.add(path.normalize(resolveChangePath(workDir, c.relPath)))
+    if (relPosix.toLowerCase() === want) hits.add(path.normalize(resolveChangePath(workDir, c.relPath)))
+    if (hits.size > 1) return null
+  }
+  return hits.size === 1 ? [...hits][0] : null
+}
+
 /** 精确快照：写/删/改名前调用。返回 changeId（异常静默——快照失败不阻塞业务） */
 export function snapshotFile(opts: {
   workDir: string

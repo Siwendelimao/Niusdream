@@ -154,6 +154,37 @@ export function encryptDpapi(plain: string): string {
   }
 }
 
+/** ★1207 DPAPI **批量**加密：一次 PowerShell 进程处理多个明文。
+ *  为什么必须有它：`encryptDpapi` 每次都要新起 PowerShell + Add-Type（实测 0.3~3 秒），
+ *  而品牌账号一轮同步要落 8 个分组的 key ⇒ 实测主线程被堵 8.3 秒，app 启动后头几秒所有请求一起排队。
+ *  批量后 8 个 key = 1 次进程调用。返回顺序与入参严格一一对应（数量不符就抛，不静默错位）。 */
+export function encryptDpapiBatch(plains: string[]): string[] {
+  if (!plains.length) return []
+  const b64In = plains.map((p) => Buffer.from(String(p), 'utf8').toString('base64'))
+  const payload = Buffer.from(JSON.stringify(b64In), 'utf8').toString('base64')
+  const script = [
+    `$ErrorActionPreference='Stop'`,
+    `$ProgressPreference='SilentlyContinue'`,
+    `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8`,
+    `try{`,
+    `Add-Type -AssemblyName System.Security -ErrorAction Stop;`,
+    `$json=[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:NIS_SEC_IN));`,
+    `$arr=$json|ConvertFrom-Json;`,
+    `$out=@();`,
+    `foreach($x in $arr){$b=[Convert]::FromBase64String($x);$r=[System.Security.Cryptography.ProtectedData]::Protect($b,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser);$out+=[Convert]::ToBase64String($r)}`,
+    `[Console]::Out.Write(($out -join ','))`,
+    `}catch{ [Console]::Out.Write('ERR:'+$_.Exception.GetType().Name) }`,
+  ].join(';')
+  let out: string
+  try { out = runPs(script, payload) }
+  catch (e: any) { throw new Error(`本机批量加密失败（DPAPI 不可用）：${e?.message || e}`) }
+  const parts = out.split(',')
+  if (parts.length !== plains.length) {
+    throw new Error(`批量加密返回数量不符：期望 ${plains.length}，实际 ${parts.length}`)
+  }
+  return parts.map((x) => DPAPI_PREFIX + x)
+}
+
 /** DPAPI 解密。解不开的典型原因就一个：**这不是加密它的那台机器/账户**（这是预期行为，不是故障）。 */
 export function decryptDpapi(blob: string): string {
   const b64 = String(blob || '').slice(DPAPI_PREFIX.length)

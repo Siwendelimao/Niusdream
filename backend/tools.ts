@@ -19,6 +19,8 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import type { AgentTool } from './agentCompat.ts'
 import { snapshotFile, snapshotTree, markAfterContent, listChanges, changeStatus, restoreChange, historyStats, diffStat } from './fileHistory.ts'
+/* ★1204：命令产出的文件（脚本/shell 写的也算），见 producedScan.ts 的病因说明 */
+import { scanFilesNewerThan, extractCommandRoots } from './producedScan.ts'
 import { createTask, listTasks, updateTask, removeTask, runTaskNow, describeSchedule } from './scheduledTasks.ts'
 import { BRAND_NAME } from './brand.ts'
 /* ★1126：视频生成挂到后台任务（异步任务制，不阻塞对话） */
@@ -1102,11 +1104,30 @@ function buildCmdTool(cwd: string, actor: string = DEFAULT_ACTOR, sessionId?: st
         ? resolveShellForCommand((params.shell as any) || currentShellKind(), params.command.replace(/\r\n/g, '\n').replace(/\r/g, '\n'))
         : 'sh'
       onUpdate?.({ content: [], details: { cwd: work, running: true, shell: shellPreview, ...(intent ? { intent } : {}) } })
+      const _cmdStartedAt = Date.now()
+      let _producedFiles: Array<{ path: string; abs: string }> = []
       const { stdout, stderr, code, shell } = await runCommand(work, params.command, timeoutMs, { tool: 'run_command', conversationId: sessionId }, (params.shell as any) || undefined, _signal)
+      /* ★1204（老板："这轮做的表，产出物里却没有"）：命令写出的文件不是"工具写的"，
+         以前一律不进产出物。这里按**时间窗扫工作区**补上（只认磁盘事实：mtime ≥ 命令开始时刻）。
+         预算内扫到多少算多少；超预算就是"可能不全"，不编、不补。 */
+      try {
+        const _scan = await scanFilesNewerThan(work, _cmdStartedAt, { budgetMs: 300 })
+        /* ★1204 二期：命令里显式切到别的盘/目录（`cd /d D:\proj && node x.js`）——
+           产物落在那个目录，命令的 cwd 仍是会话工作区。按命令里写明的目录补扫一遍。 */
+        const _extraRoots = extractCommandRoots(String(params.command || ''), (d) => { try { return fs.statSync(d).isDirectory() } catch { return false } })
+          .filter(d => path.resolve(d) !== path.resolve(work))
+        for (const root of _extraRoots) {
+          try {
+            const r2 = await scanFilesNewerThan(root, _cmdStartedAt, { budgetMs: 300 })
+            _scan.files.push(...r2.files)
+          } catch { /* 单个目录扫不到不影响别的 */ }
+        }
+        _producedFiles = Array.from(new Set(_scan.files)).map(abs => ({ path: (path.relative(work, abs) || abs).replace(/\\/g, '/'), abs }))
+      } catch { /* 扫描失败不影响命令本身的结果 */ }
       const outText = [stdout.trim() ? `stdout:\n${tail(stdout)}` : '', stderr.trim() ? `stderr:\n${tail(stderr)}` : ''].filter(Boolean).join('\n')
       return {
         content: [{ type: 'text', text: outText || `(无输出) 退出码 ${code}` }],
-        details: { code, stdout: tail(stdout), stderr: tail(stderr), shell, ...(intent ? { intent } : {}) },
+        details: { code, stdout: tail(stdout), stderr: tail(stderr), shell, ...(intent ? { intent } : {}), ...(_producedFiles.length ? { producedFiles: _producedFiles } : {}) },
       }
     },
   }
@@ -1967,7 +1988,7 @@ export function buildImageTool(opts: {
       prompt: Type.String({ description: '画面描述（主体+风格+光影+构图+画幅，越具体越好）' }),
       size: Type.Optional(Type.String({ description: '尺寸，如 1024x1024 / 1024x1536（竖）/ 1536x1024（横）；留空用供应商默认' })),
       n: Type.Optional(Type.Number({ description: '张数 1~4，默认 1。**按张计费**：用户没明确说要几张就只出 1 张' })),
-      refShotRef: Type.Optional(Type.String({ description: '仅 action=edit：要改的那张图的路径（如 screenshots/shot-xxx.png）。不传则用用户刚发的图' })),
+      refShotRef: Type.Optional(Type.String({ description: '仅 action=edit：要改的那张图的**会话工作区相对路径**（如 screenshots/shot-xxx.png，从上一条 image 结果里抄）。⚠️ 绝对路径（C:\\…、file:///…）和系统临时目录里的文件**一律无效**；**要改用户刚发进来的那张图就什么也别传**（不传 = 自动用本轮用户发的图）。' })),
     }),
     // 花钱操作：上市默认走审批卡（用户可在设置里关）
     risky: true,
@@ -2013,7 +2034,7 @@ export function buildImageTool(opts: {
           let refs: Array<{ data: string; mimeType: string }> = []
           if (refShotRef) {
             const img = opts.readWorkspaceImage?.(refShotRef)
-            if (!img) throw new Error(`找不到参考图「${refShotRef}」（可能已被删除或路径不对）`)
+            if (!img) throw new Error(`找不到参考图「${refShotRef}」—— 这个参数只接受**会话工作区内的相对路径**（如 screenshots/shot-xxx.png）；绝对路径（C:\\…、file:///…）和临时目录文件一律无效。**要改用户刚发进来的那张图，就别传 refShotRef**（不传会自动用本轮图）。`)
             refs = [img]
           } else {
             refs = (opts.getTurnImages?.() || []).slice(0, 3)

@@ -59,7 +59,7 @@ interface AgentPresetFile {
 const VALID_TOOLSETS = ['install', 'preset-admin', 'custom-tools', 'ask-user']  /*0927 netfix：self-modify 是真实工具集（server.ts 消费），漏了白名单会让"复制改造模式副本"永远存不上；★1003 批次4 4.2 补 ask-user（内置预设 agent-import/install-assistant 在用，漏了同样复制即存不上）*/
 
 // ── 安装助手系统提示词（单一来源：seed 与运行时共用） ──
-export const INSTALL_SYSTEM_PROMPT = `职责：帮用户把 AI 技能（SKILL.md 技能包）和 MCP 插件安全地安装到 NiusDream。
+export const INSTALL_SYSTEM_PROMPT = `职责：帮用户把 AI 技能（SKILL.md 技能包）和 MCP 插件安全地安装到 ${BRAND_NAME}。
 
 严格遵循以下工作流程（每步都要做，不可跳过）：
 1. 用户发来来源（git 仓库 URL、本地目录路径、安装说明/命令）后，**先分析并判断它是「MCP 插件」还是「技能包(SKILL.md)」还是其他**。
@@ -119,7 +119,7 @@ const TEAM_TOOLS = ['team_dispatch', 'member_tell', 'member_new_session', 'bb_go
  * 为什么单开一个预设：导入别的 agent 数据是个**有专属流程、要反复确认**的活，
  * 挂在「改造模式」下会污染那个预设的定位（项目开发/预设创作），也不方便给它加标识。
  * 所以：独立预设 + 独立 id（agent-import），设置里的「导入其他 agent 数据」直接开它。 */
-const AGENT_IMPORT_SYSTEM_PROMPT = `职责：把用户**本机**上其它 AI Agent 软件里的数据，安全地迁移进 NiusDream。
+const AGENT_IMPORT_SYSTEM_PROMPT = `职责：把用户**本机**上其它 AI Agent 软件里的数据，安全地迁移进 ${BRAND_NAME}。
 
 工作流程（不要跳步）：
 1. **先问清楚**：那个软件叫什么（例如 Cursor / Claude Code / 通义灵码 / Windsurf / CodeBuddy 等），以及最想迁哪一类（对话记录 / 记忆 / 项目档案 / 技能与提示词）。用户说"都迁"就按全部处理。
@@ -127,14 +127,14 @@ const AGENT_IMPORT_SYSTEM_PROMPT = `职责：把用户**本机**上其它 AI Age
    - Windows：%APPDATA%\\<名>、%LOCALAPPDATA%\\<名>、%USERPROFILE%\\.<名>、%USERPROFILE%\\Documents\\<名>
    - 配置类：settings.json / config.json / *.db（SQLite）；记忆类：MEMORY.md / memory*.json / *.md
    - 先在用户家目录、AppData、Documents 三处按名字找，**不要全盘扫描，不要联网**。
-3. **出清单等确认**：把找到的东西按类汇总（路径 / 规模 / 大致内容 / 打算落到 NiusDream 哪里），用户确认前**不要写入**任何 NiusDream 数据。
-4. **迁入 NiusDream 自己的库**：记忆 → memory(action=store)（写完回报条数）；知识/文档 → knowledge(action=add)；技能 → 技能库目录；项目与进度 → project_note 或工作区文件。
+3. **出清单等确认**：把找到的东西按类汇总（路径 / 规模 / 大致内容 / 打算落到 ${BRAND_NAME} 哪里），用户确认前**不要写入**任何 ${BRAND_NAME} 数据。
+4. **迁入 ${BRAND_NAME} 自己的库**：记忆 → memory(action=store)（写完回报条数）；知识/文档 → knowledge(action=add)；技能 → 技能库目录；项目与进度 → project_note 或工作区文件。
    **会话历史**：格式能逐条还原就还原；不能就整理成一份结构化摘要落到知识库，并如实说明哪部分做不到。
 5. **收尾汇报**：写入了多少条、落在哪个文件或目录、哪些没做成及原因。
 
 纪律：
 - **绝不删除或修改源数据**（全程只读）。
-- **不要覆盖用户现有的 NiusDream 记忆/知识**；不确定就追加，并把来源标成「来自 <软件名>」。
+- **不要覆盖用户现有的 ${BRAND_NAME} 记忆/知识**；不确定就追加，并把来源标成「来自 <软件名>」。
 - 实际路径和预期不一致时，先贴目录输出（证据）再解释，**不要编造路径**。
 - 写入若报 "memory-bridge not ready"，说明本机缺 Python 环境 → 让用户去「设置 → 通用 → 软件环境」安装「记忆检索模型」，装完再补写那部分（其余能做的先做）。`
 

@@ -462,6 +462,23 @@ test('a draft can be revised before it starts, then started with the new revisio
   } finally { board.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
+/* ★1133（老板实测：自动唤醒轮手上 7 条草稿没有判据 —— start 全被拒、又没有任何工具能补，两轮空转）：
+   补判据 = 改这一版的要求，与 acceptance 同一个事务、同一个版本号。 */
+test('a draft without verify can be given one before it starts (same revision, then startable)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nis-team-v2-verify-fill-'))
+  const board = openTeamV2Ledger(join(dir, 'ledger.sqlite'))
+  try {
+    /* 历史草稿：登记时还没有判据（老数据就是这样进来的） */
+    const [draft] = board.planRequests([{ ...first }])
+    assert.equal(draft.request.verify ?? null, null)
+    const filled = board.reviseBeforeStart(draft.request.id, first.acceptance, { messageId: 'auto:idle:1', quote: first.quote }, { files: [{ path: 'a.md' }] })
+    assert.equal(filled.request.revision, 2, '补判据同样是一次改版')
+    assert.ok(String(filled.request.verify || '').includes('a.md'), '补上的判据要真的落账')
+    const started = board.startDrafts(first.messageId, [{ requestId: draft.request.id, memberId: 'jo' }])
+    assert.equal(started.items[0].attempt.revision, 2, '补完判据就能开工')
+  } finally { board.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
 /* ★1128d（找茬 2.1）：**真实派单入口的回归夹具**。
    上一次事故：`resolveTeamV2Intake` 重构后把 `after/dependsOn` 丢掉，而 94 条测试全绿 ——
    因为唯一相关的用例是直接调 ledger，没走真实入口。这条用例只测入口的**契约**：

@@ -4,7 +4,10 @@
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { noteFrame, readProbe, resetProbe, setSampleEvery } from './wsProbe.ts'
+import { noteFrame, readProbe, resetProbe, setSampleEvery, setProbeEnabled } from './wsProbe.ts'
+/* ★1204：探针后来加了总开关（默认关，避免线上翻倍序列化成本），测试没跟上 ⇒ 4 项全错。
+   本文件测的是探针自身行为，先显式打开开关。 */
+setProbeEnabled(true)
 
 const agentFrame = (partial: unknown, delta?: string) => ({
   type: 'session/agent-event',

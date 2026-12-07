@@ -12,7 +12,7 @@
  * 形态：**纯内存**注册表 —— 后端一退出，这些进程归 Windows 管；面板只回答"此刻还有谁在跑、是谁拉起的"。
  */
 import { spawnSync } from 'node:child_process'
-import { procStartStamp, sameStamp, procCmdlineOf, sameCmdline } from './procIdentity.ts'
+import { procStartStamp, procStartStampAsync, sameStamp, procCmdlineOf, sameCmdline } from './procIdentity.ts'
 
 interface ProcOrigin {
   /** 拉起它的工具名：run_command / project_run_command / bg_start … */
@@ -114,24 +114,20 @@ export function procRegister(pid: number, meta: { exe?: string; cmdline?: string
   /* ★第十三轮：**先登记持久事实，再查指纹**（关闭"启动→落库"的崩溃窗口）。
      阶段 1 只带 pid（指纹未知，如实写 null）；阶段 2 指纹出来后再补同一行。 */
   if (registrar) registrar(p, 'spawned')
-  /* 指纹同步补一次（~150ms）：拿不到就不记 —— procKill 里"没有指纹"走宽松分支，见那里的守卫 */
-  p.pidStart = procStartStamp(n) || undefined
-  if (registrar) registrar(p, 'identified')
-  /* ★1129g（真机实测：成员自己起的 headless Edge 就是"无指纹"进程，残留后永远杀不掉 ⇒ 围栏卡死）：
-     进程刚 spawn 时 Windows 还没稳定（多进程应用尤其慢），同步查指纹常常拿到空。
-     这里**延迟再补一次**，补上就按同一行登记（fence 落库随 `identified` 更新）——
-     不是兜底：它补的是"这个进程的真实启动时间"这一个事实，补不到就仍然如实保持无指纹。 */
-  if (!p.pidStart) {
-    const t = setTimeout(() => {
-      const again = procStartStamp(n)
-      if (!again) return
-      const cur = procs.get(id)
-      if (!cur || cur.pid !== n) return   // 已经结束/被替换：不补
-      cur.pidStart = again
-      try { registrar?.(cur, 'identified') } catch { /* 登记失败不影响进程本身 */ }
-    }, 1500)
-    ;(t as any)?.unref?.()
-  }
+  /* ★1133（老板："能确保不会再堵吗"）：指纹改为**异步补**。
+     原来这里 `procStartStamp(n)` 是 spawnSync 起一次 PowerShell（0.3~10 秒，实测过的量级），
+     而它在**每一个工具进程启动**的路径上 —— 主 agent 每跑一条命令，后端就被按住几秒：
+     期间所有 RPC 排队（需求单超时）、所有 SSE 帧发不出去。
+     语义不变：阶段 1 先登记（指纹 null 如实写），阶段 2 补到就按同一行更新；
+     补不到就继续如实保持无指纹（procKill 那边"证不出身份就拒绝"的守卫照旧）。
+     ★1129g 那条"延迟 1.5 秒再补一次"也一并删掉 —— 异步查询本身就会等进程稳定，不需要再赌一次。 */
+  void procStartStampAsync(n).then(stamp => {
+    if (!stamp) return
+    const cur = procs.get(id)
+    if (!cur || cur.pid !== n) return   // 已经结束/被替换：不补
+    cur.pidStart = stamp
+    try { registrar?.(cur, 'identified') } catch { /* 登记失败不影响进程本身 */ }
+  })
   emit(p)
   return id
 }

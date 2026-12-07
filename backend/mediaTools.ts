@@ -13,7 +13,7 @@
 import path from 'node:path'
 import { DATA_ROOT } from './paths.ts'
 import { loadJsonOrBackup, persistJson } from './jsonStore.ts'
-import { getState, plainKeyById, endpointBase, resolveModelKind } from './providers.ts'
+import { getState, plainKeyById, plainModelKeyById, endpointBase, resolveModelKind } from './providers.ts'
 
 export type MediaKind = 'image' | 'video'
 
@@ -112,7 +112,8 @@ export function resolveMediaTarget(kind: MediaKind): ResolvedMediaTarget {
     ...ref,
     kind,
     base: endpointBase(p.base, protocol),
-    apiKey: plainKeyById(ref.providerId),
+    /* ★1203：按**模型所属分组**取 key（unify 一个供应商里汇总了多组模型，每组一把 key） */
+    apiKey: plainModelKeyById(ref.providerId, ref.modelId),
     proxyUrl: String((p as any).proxyUrl || ''),
     protocol,
     /* 适配器族判定：OpenRouter 的生图是「chat/completions + modalities:["image"]」，

@@ -96,13 +96,18 @@ export function rebuildTranscriptFromMessages(messages: any[], sysText?: string)
     let cur: any[] = []
     let openCalls = 0
     let segNo = 0
-    const pendingResults: Array<{ callId: string; text: string }> = []
+    /* ★1129（成员会话截图裂图的根源之一）：**工具结果的 details 必须原样带过来**。
+       原来这里只搬了 `text`，重建出来的 `toolResult` 没有 `details` ⇒ 截图的 `shotRef` 在这里就没了。
+       主会话有 `<id>/transcript.json` 不重建；成员会话从来不写它（实测 117/117 没有）⇒ 每次加载都重建
+       ⇒ 成员对话里的截图**必然**丢（老板："团队模式成员的对话的截图是裂开的"）。
+       `details` 是工具结果的事实（截图引用/退出码/结构化产出都在里面），与 `content` 一样属于要还原的数据。 */
+    const pendingResults: Array<{ callId: string; text: string; details?: any }> = []
     /* 本轮 assistant 里 toolCall 的出现顺序：出结果时**按它排**。
        实测（0fb99fad）：messages 里 tool_result 的交错顺序可能是反的，而 pi 要求"结果顺序跟随调用顺序"。 */
     const callOrder: string[] = []
     const flushResults = () => {
       const ordered = pendingResults.slice().sort((a, b) => callOrder.indexOf(a.callId) - callOrder.indexOf(b.callId))
-      for (const r of ordered) out.push({ role: 'toolResult', toolCallId: r.callId, content: [{ type: 'text', text: r.text }] })
+      for (const r of ordered) out.push({ role: 'toolResult', toolCallId: r.callId, content: [{ type: 'text', text: r.text }], ...(r.details !== undefined ? { details: r.details } : {}) })
       pendingResults.length = 0
       callOrder.length = 0
     }
@@ -150,7 +155,8 @@ export function rebuildTranscriptFromMessages(messages: any[], sysText?: string)
         const cid = String(b?.toolUseId || b?.id || '')
         if (cid && !seenResults.has(cid)) {
           seenResults.add(cid)
-          pendingResults.push({ callId: cid, text: textOfToolResult(b?.content) })
+          const _det = (b as any)?.details
+          pendingResults.push({ callId: cid, text: textOfToolResult(b?.content), ...(_det !== undefined ? { details: _det } : {}) })
           openCalls = Math.max(0, openCalls - 1)
         }
       } else if (ty === 'image' && typeof b?.data === 'string') {

@@ -170,6 +170,10 @@ export const INJECT_MARKERS = [
      【待验收】只是叫醒主 agent 去汇报"有几单在等你验收"，用户不需要念这段指令 ——
      登记成注入段（label 空 = 不画段首），正文在投影里清空（见 server.ts 的 teamReturnPublicMessage）。 */
   { prefix: '【待验收', kind: 'team_awaiting', label: '' },
+  /* ★1133（老板截图：自动派单那条长指令被画成蓝色用户气泡）：它同样是**给主 agent 的内部指令**，
+     不是用户说的话。登记成注入段 ⇒ 投影里清正文（见 server.ts 的 teamReturnPublicMessage），
+     界面只剩段首一条「自动派单」内联通知 —— 老板要的正是这个形态，不是用户通知。 */
+  { prefix: '【自动派单', kind: 'auto_dispatch', label: '自动派单' },
 ]
 
 export const INJECTED_USER_PREFIXES = INJECT_MARKERS.map((x) => x.prefix)

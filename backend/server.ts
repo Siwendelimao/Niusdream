@@ -9,7 +9,7 @@ import './dataRuntimeRequire.ts' // Synchronous: bootstrap must acquire locks be
 import './winNoPopup.ts' // ★0930 弹窗兜底：child_process 强制 windowsHide（必须最先加载，见该文件头注释）
 import { injectPreviewPicker } from './previewPicker.ts'
 import { mergeUserQuotes, renderUserQuotesBlock } from './compactionQuotes.ts'
-import { BRAND_NAME } from './brand.ts'
+import { BRAND_NAME, brandLogoFile, brandRpc, loadBrandPlugin } from './brand.ts'
 /* ★1016 s1：允许根（只读/预览放开，写仍限工作区）—— 见 readRoots.ts 头注释 */
 import { isReadablePath, allowedReadRoots, readRootsDenyMessage } from './readRoots.ts'
 /* ★1035-ARCH：/api/ws —— 连接管理与挂载。
@@ -29,6 +29,8 @@ import { projectCoordinationUsage, projectTeamV2Usage } from './teamV2Usage.ts'
 import { createTeamV2Scheduler } from './teamV2Scheduler.ts'
 import { memberBaseWorkDir } from './teamV2MemberDir.ts'
 import { deliveryEntries } from './teamV2DeliveryPaths.ts'
+/* ★1131（团队任务 #9）：产物/预览的**相对路径归一**（唯一处，见该文件头注） */
+import { resolveProducedPath, nearestExistingDir, missingArtifactText, type ProducedBases, type ProducedResolution } from './producedPaths.ts'
 import { normalizeTeamV2Verify, resolveTeamV2Drafts, resolveTeamV2Intake, type TeamV2UiCheck } from './teamV2Intake.ts'
 import { describeVerifyOutcome, runTeamV2Verify } from './teamV2Verifier.ts'
 import { prepareTeamV2Review, type ReviewReceipt } from './teamV2ReviewInput.ts'
@@ -38,7 +40,7 @@ import { createTeamV2Reviewer, REVIEW_OUTPUT_TOKENS, REVIEW_SYSTEM, type ReviewU
 import { memberReportArtifact, MEMBER_REPORT_FORMAT } from './teamV2Report.ts'
 import { buildStageBrief } from './teamV2Delivery.ts'
 import { buildAwaitingHumanNotice } from './teamV2HumanNotice.ts'
-import { ATTEMPT_DIR, createAttemptWorktree, deliverWorktree, removeAttemptWorktree, sweepAttemptWorktrees, sweepAttemptWorktreesAsync, worktreeChangedFiles } from './teamV2Worktree.ts'
+import { ATTEMPT_DIR, createAttemptWorktree, deliverWorktree, removeAttemptWorktree, sweepAttemptWorktrees, worktreeChangedFiles } from './teamV2Worktree.ts'
 import { diffRootTrees, snapshotRoot } from './teamV2RootFence.ts'
 import { stageReturnResult, stageBlockedReason, stageFailReason, reviewCardEntry } from './teamV2Delivery.ts'
 import type { TeamReturnReport } from './teamV2Delivery.ts'
@@ -79,7 +81,7 @@ import { addGalleryEntry, listGallery, galleryCount, removeGalleryEntry, markDel
 /* ★1128：工具执行分级 + 按会话的并行闸门（见文件头注释） */
 import { applyExecutionModes, createToolGate, DEFAULT_TOOL_GATE_LIMIT } from './toolExecMode.ts'
 /* ★1010：项目档案「档案卡」（体量 + 各节行范围 + 最近进度/决策）——新窗口开箱即知，别再整份读档案 */
-import { buildNoteDigest } from './noteDigest.ts'
+import { buildNoteDigest, NOTE_SECTIONS, PROJECT_NOTE_FILE } from './noteDigest.ts'
 /* ★1012i：工具输出 spill（全文落盘 + 确切取回路径）—— 共享模块，与 tools.ts 同一份实现 */
 import { omitNotice } from './spillStore.ts'
 import { LAZY_FAMILIES, familyIndexLine, splitToolsForRequest, shouldMountLoader } from './lazyTools.ts'
@@ -87,7 +89,7 @@ import { LAZY_FAMILIES, familyIndexLine, splitToolsForRequest, shouldMountLoader
 import { buildProfileBlock, parseProfileLinks, profileEntries, readProfile, writeProfile } from './memoryProfile.ts'
 /* ★1122：软件环境的安装源**远程可配**（改源不用重新打包）—— 域名白名单钉在代码里防篡改 */
 import { loadEnvSources, DEFAULT_SOURCES, fillTemplate } from './envSources.ts'
-import { listChanges, readObject, checkConflict, restoreChange, putObject, saveChanges, listOrphanWorkdirs, setWorkdirsRootProvider, removeWorkdir, diffStatByHash, resolveChangePath, changeStatus, turnSummaries, enforceBudget, setHistoryQuota, historyStats, autoCleanHistory, unifiedDiff, type HistoryChange } from './fileHistory.ts'
+import { listChanges, readObject, checkConflict, restoreChange, putObject, saveChanges, listOrphanWorkdirs, setWorkdirsRootProvider, removeWorkdir, diffStatByHash, resolveChangePath, changeStatus, turnSummaries, enforceBudget, setHistoryQuota, historyStats, autoCleanHistory, unifiedDiff, changePathForRelative, type HistoryChange } from './fileHistory.ts'
 import { memoryBridge, buildMemoryTools, setProfileWriteConfirm, setKnowledgeScope, resetMemoryPython, BRIDGE_SCRIPT, USING_BUNDLED_KERNEL, currentMemoryDir, defaultMemoryDir, setDistillLlm, coreDigestLine, memoryPythonCommand } from './memoryBridge.ts'
 import { listPinned, pinPinned, unpinPinned, type PinnedKind } from './pinnedStore.ts'
 import { extractEntityKeywords } from './keywordTerms.ts'
@@ -120,6 +122,11 @@ import { mcpHubInit, mcpHubInstall, mcpHubRemove, mcpHubDisconnect, getMcpAgentT
 import * as browserEngine from './browserEngine.ts'
 import * as browserRetirement from './browserRetirement.ts'
 import type { McpToolInfo } from './mcpRuntime.ts'
+
+/* ★1130 品牌层：加载品牌包扩展（设了 NIS_BRAND_DIR 且品牌包提供 backend/index.ts 时才加载）。
+   放在这里 = 任何 RPC 到达之前一定已完成；没设变量时立即 return，零开销。
+   ⚠️ 加载失败直接抛 → 启动失败。绝不静默退化成"没有账号功能"（那种失败没人会发现）。 */
+await loadBrandPlugin(DATA_ROOT)
 
 /** 内置虚拟 MCP server 注册（0904 浏览器）：工具命名抄 webbridge 的 wb_* 语义。
  *  execute 直接调 browserEngine 内存函数 → 自动受 预设总开关 / 开关B(enabled) / 仓库 / list_tools 全链路管辖。 */
@@ -547,10 +554,14 @@ function saveShotIntoWorkspace(sessionId: string, raw: string, base64: string): 
 function persistShot(sessionId: string | undefined, base64: string, mime: string, meta?: { prompt?: string; model?: string; size?: string }): Record<string, any> {
   const ext = mime.includes('png') ? 'png' : mime.includes('gif') ? 'gif' : mime.includes('webp') ? 'webp' : 'jpg'
   const wd = sessionId ? sessions.get(sessionId)?.workDir?.trim() : ''
-  if (!wd) return { dataUrl: `data:${mime};base64,${base64}` }
+  /* ★1205（老板实测"生图成功，但对话流和画廊里都没有"）：**没有工作区不等于不落盘**。
+     原来这里直接 `return { dataUrl }` —— 图只内联在工具 details 里：画廊没有条目、前端也拿不到
+     `shotUrl`（它只认 shotUrl/shotRef）⇒ 图凭空消失，而且 base64 还把消息撑成 1.6MB。
+     现在统一落到**数据根的公共媒体目录**，资产库/画廊照常登记（内容寻址，跟会话是否绑目录无关）。 */
+  const dirAbs = wd ? path.join(wd, 'screenshots') : path.join(DATA_ROOT, 'media', 'generated')
+  const refBase = wd ? 'screenshots' : 'media/generated'
   try {
     const fname = `shot-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.${ext}`
-    const dirAbs = path.join(wd, 'screenshots')
     fs.mkdirSync(dirAbs, { recursive: true })
     const full = path.join(dirAbs, fname)
     fs.writeFileSync(full, Buffer.from(base64, 'base64'))
@@ -559,7 +570,7 @@ function persistShot(sessionId: string | undefined, base64: string, mime: string
     /* ★1126：**所有落盘图都进索引**（不再只记带 prompt 的）——
        带 prompt 的算 AI 生成，其余（截图/转发的图）算截图；画廊按 kind 分两栏。 */
     addGalleryEntry({
-      shotRef: `screenshots/${fname}`,
+      shotRef: `${refBase}/${fname}`,
       sessionId: sessionId || '',
       prompt: meta?.prompt || '',
       model: meta?.model || '',
@@ -567,11 +578,83 @@ function persistShot(sessionId: string | undefined, base64: string, mime: string
       ts: Date.now(),
       kind: meta?.prompt ? 'image' : 'screenshot',
     })
-    return { shotRef: `screenshots/${fname}`, mime }
+    /* ★1129（**成员会话截图裂图的根源**）：截图这类"会话附件"除了落工作区（画廊/IM 要用真实文件路径），
+       **还要进会话资产库**（`data/session-assets/<sha256>.<ext>`，内容寻址、与会话同寿命），并把**权威地址**
+       `shotUrl` 一起写进 details：
+         · 老口径 `shotRef` 是相对路径，前端必须用"当前是哪个会话"去拼 workspace-file 地址 ——
+           读取侧的会话身份/工作区与写入侧不一致时拼出来就是 404 ⇒ **裂图**。
+         · `shotUrl` 内容寻址，与"谁在看"无关、与会话同寿命 ⇒ 同一条消息在任何窗口都指向同一份字节。
+       这正是用户附件图一直在用的那套（`SESSION_ASSETS` + `/api/session-asset/`），截图以前漏了这条。 */
+    const assetRef = (() => {
+      try { return SESSION_ASSETS.ensureFromBase64(mime, base64) } catch { return null }
+    })()
+    const assetUrl = assetRef ? `${ASSET_URL_PREFIX}${assetRef}` : ''
+    return { shotRef: `${refBase}/${fname}`, mime, ...(assetUrl ? { shotUrl: assetUrl } : {}) }
   } catch {
     return { dataUrl: `data:${mime};base64,${base64}` }
   }
 }
+/** ★1131（回归修）：**块 details 里的截图附件路径** —— 两种工具形态在这里统一成一个口径。
+ *
+ * 实测两种形态（真实数据，不是推测）：
+ *   · `wb_send_screenshot` / 生图 → `details = { shotRef: 'screenshots/shot-….png', mime, shotUrl? }`
+ *   · `wb_screenshot`（传了 `save:`）→ `details = { shotSaved: { rel: 'docs/shots/4399.png', abs, bytes } }`
+ * 上一版只认 `shotRef` ⇒ 第二种形态**连 shot 块都不产生** ⇒ 成员对话里那行截图彻底消失
+ * （老板实测：`wb_screenshot` + `save: docs/shots/4399.png` 那一行没有图）。
+ * 空串 = 这条工具结果**没有**截图附件（不是"找不到"）。 */
+function shotRefOfDetails(d: any): string {
+  if (!d || typeof d !== 'object') return ''
+  if (typeof d.shotRef === 'string' && d.shotRef) return d.shotRef
+  const rel = d?.shotSaved?.rel
+  return typeof rel === 'string' ? rel : ''
+}
+
+/** ★1131：**这个地址取得到字节吗** —— 由后端回答（前端不猜、不用 onerror 掩盖）。
+ *  · 会话资产地址（`/api/session-asset/<sha>`）→ 查资产库；
+ *  · 其余（workspace-file 形态）→ 按**该块所属会话**的工作区解析后查磁盘。
+ *  解析失败（越界 / 无工作区 / 会话不存在）也算"取不到"：那是**事实**，不是兜底。
+ *  ⚠️ 只在投影出口对"带截图附件的块"各查一次（一个时钟帧里通常 0~2 个），成本可忽略。 */
+function shotBytesMissing(sessionId: string, url: string, ref: string): boolean {
+  const u = String(url || '')
+  const am = u.match(/\/api\/session-asset\/([^?&#]+)/)
+  if (am) {
+    try { return SESSION_ASSETS.resolveRef(decodeURIComponent(am[1])) === null } catch { return true }
+  }
+  if (!ref) return false
+  try {
+    const s = sessions.get(String(sessionId || ''))
+    if (!s) return true
+    return !fs.existsSync(resolveReadPath(s, ref))
+  } catch { return true }
+}
+
+/** ★1131：**把"截图附件"派生字段一次算齐**（唯一实现：投影出口与实时尾块都调它）。
+ *  输入是工具结果的原始 details，输出是给渲染用的 details：
+ *    · shotUrl / shotUrls        —— 可直接用的地址（相对服务路径；前端只接 BRIDGE_URL）
+ *    · shotMissing / shotUrlsMissing —— 该地址**取不到字节**（文件被删/工作区搬走）
+ *    · shotName                  —— 文件名（占位文案要说清是哪一张）
+ *  没有截图附件的 details 原样返回（不添字段）。 */
+function deriveShotFields(sessionId: string, details: any): any {
+  const d = details
+  if (!d || typeof d !== 'object') return d
+  const ref = shotRefOfDetails(d)
+  const multi: string[] = Array.isArray(d.shots) ? d.shots.filter((x: any) => typeof x === 'string' && !!x) : []
+  if (!ref && !multi.length) return d
+  const base = `/api/workspace-file?sessionId=${encodeURIComponent(String(sessionId || ''))}&path=`
+  const next: any = { ...d }
+  if (ref && !(typeof d.shotUrl === 'string' && d.shotUrl)) next.shotUrl = base + encodeURIComponent(ref)
+  if (multi.length && !(Array.isArray(d.shotUrls) && d.shotUrls.length)) next.shotUrls = multi.map((r) => base + encodeURIComponent(r))
+  /* 逐张判"字节还在不在"（多图时给等长数组，前端按格渲染占位） */
+  if (typeof next.shotUrl === 'string' && next.shotUrl) {
+    next.shotMissing = shotBytesMissing(String(sessionId || ''), next.shotUrl, ref)
+    if (ref) next.shotName = path.basename(ref)
+  }
+  if (Array.isArray(next.shotUrls) && next.shotUrls.length) {
+    next.shotUrlsMissing = (next.shotUrls as string[]).map((u, i) => shotBytesMissing(String(sessionId || ''), u, multi[i] || ''))
+  }
+  return next
+}
+
 /** 从 dataUrl 拆出 base64+mime，统一走 persistShot（path=图片直发分支用，源文件已在磁盘但仍归拢进 screenshots/） */
 function persistShotFromDataUrl(sessionId: string | undefined, dataUrl: string): Record<string, any> {
   const m = /^data:([^;]+);base64,(.+)$/.exec(dataUrl)
@@ -1148,12 +1231,13 @@ import { clearBlackboard, abortSubAgents, abortSubAgentByMember, loadBlackboard,
 /* ★m6-member-model：成员会话模型决策（判定本体独立成模块 ⇒ 可隔离单测；这里只注入真依赖） */
 import { applyResolvedMemberTurnModel, resolveMemberTurnModel, type MemberTurnLlm, type MemberTurnLlmDeps } from './memberTurnModel.ts'
 import { runningSubAgentCount, setSubAgentsIdleHook } from './teamRuntime.ts'
-import { procStartStamp, procStartStampAsync, sameStamp, procCmdlineOf, sameCmdline } from './procIdentity.ts'
+import { procStartStamp, procStartStampAsync, sameStamp, procCmdlineOf, procCmdlineOfAsync, sameCmdline } from './procIdentity.ts'
 import { judgeFenceProbe, isFenceCleared, type ProbeVerdict } from './teamV2FenceProbe.ts'
 import { bindTeamAttempt, unbindTeamAttempt, teamAttemptOf, type TeamAttemptIdentity } from './teamV2AttemptScope.ts'
+import { enqueueTeamNotes, teamNoteIdsIn, teamNoteMessage, undeliveredNotes, type TeamNote } from './teamV2Notes.ts'
 import { buildCloneTools, cancelClones, isCloneRunActive } from './cloneRuntime.ts'
 import { Type as TbType } from 'typebox'
-import { currentLlmConfig, endpointBase, getState, isBuiltinProvider, setProviderKey, setProviderLogo, setActiveModel, setActiveEffort, activeEffort, setProviderBase, setProviderProxy, setProviderProtocol, toggleProviderEnabled, addProvider, removeProvider, setModels, fetchModelsRemote, testConnectionRemote, revealKey, plainKeyById, plainKey, sealPortableKeys, unsealPortableKeys, autoSyncZenFreeModels, ensureProviderKeysWarmed, resolveModelCaps, resolveModelKind, resolveModelEfforts, clampEffort, resolveMaxOutput, resolveContextWindow, resolveMaxInput, reloadProviders, keepImportedProviderModels, backgroundLlmConfig, setBackgroundModel, type ProviderModel, opencodeGatewayHeaders } from './providers.ts'
+import { currentLlmConfig, endpointBase, getState, isBuiltinProvider, setProviderKey, setProviderGroupKeys, setProviderLogo, setActiveModel, setActiveEffort, activeEffort, setProviderBase, setProviderProxy, setProviderProtocol, effectiveProtocol, setModelProtocol, toggleProviderEnabled, addProvider, removeProvider, setModels, fetchModelsRemote, testConnectionRemote, revealKey, plainKeyById, plainKey, sealPortableKeys, unsealPortableKeys, autoSyncZenFreeModels, ensureProviderKeysWarmed, resolveModelCaps, resolveModelKind, resolveModelEfforts, clampEffort, resolveMaxOutput, resolveContextWindow, resolveMaxInput, reloadProviders, keepImportedProviderModels, backgroundLlmConfig, setBackgroundModel, type ProviderModel, opencodeGatewayHeaders } from './providers.ts'
 /* ★ 1001：密钥加密（enc:v1:dpapi/…）的判定 —— 发送前用它拦"把密文当明文发出去"这一类代码缺陷 */
 import { isEncrypted } from './secretbox.ts'
 import { sanitizeRequestMessages, repairToolPairing } from './messageSanitize.ts'
@@ -1204,6 +1288,10 @@ function logMM(msg: string) {
 
 // 0911 #16：支持 NIS_PORT 覆盖（冒烟副本验证用，默认仍是 8766）
 let PORT = Number(process.env.NIS_PORT || 8766)
+
+/** ★预览失败态：可达性探测的超时（毫秒）。4s 与前端 `/api/ping` 探针同一量级 ——
+ *  预览是交互动作，等太久用户已经在怀疑"卡住了"；超时就是明确的失败（kind='timeout'），不拖。 */
+const PROBE_URL_TIMEOUT_MS = 4000
 
 /** In-process consumers can wait for the real bind instead of guessing a port. */
 export async function backendListeningAddress() {
@@ -2856,15 +2944,18 @@ function resolveLlmCfg(override?: { provider?: string; model_id?: string } | nul
   if (!pid || !mid) return base
   const prov = getState().providers.find(x => x.id === pid) as any
   if (!prov) return base
+  /* ★1203：override 指定了具体模型 ⇒ 协议也要按**那个模型**算（模型级可覆盖供应商级）。
+     原来这里取 prov.protocol，会让"提炼模型"这类 override 调用绕开模型级协议。 */
+  const proto = effectiveProtocol(prov, mid)
   return {
     ...base,
     providerId: prov.id,
     providerName: prov.name,
-    base: endpointBase(prov.base, prov.protocol),
+    base: endpointBase(prov.base, proto),
     apiKey: plainKeyById(prov.id),            // ★ 1001：取明文（原为 prov.apiKey = 落盘密文）
     model: mid,
     proxyUrl: prov.proxyUrl || '',
-    protocol: (prov.protocol || 'openai-completions') as any,
+    protocol: proto as any,
   }
 }
 
@@ -2910,9 +3001,9 @@ function directLlmRequest(llmCfg: ReturnType<typeof resolveLlmCfg>, prompt: stri
   } as any
   return async () => {
     const st = proto === 'anthropic-messages'
-      ? anthropicMessagesStream(piModel as any, ctx, callOpts)
+      ? anthropicMessagesStream(piModel as any, ctx, callOpts, _effort)
       : proto === 'google-generative-ai'
-        ? googleGeminiStream(piModel as any, ctx, callOpts)
+        ? googleGeminiStream(piModel as any, ctx, callOpts, _effort)
         : (proto === 'openai-responses' ? openaiResponsesStream : openaiCompletionsStream)(piModel as any, ctx, callOpts)
     for await (const ev of st) {
       if (ev.type === 'done' || ev.type === 'error') return ev
@@ -3924,7 +4015,8 @@ function resolveSessionLlm(sessionId: string): ResolvedSessionLlm | null {
        —— 这就是 1001「测试能通、发消息就 401」的根因。别再直接读 p.apiKey。
        ★1116：同时补 base 归一化与 protocol —— 这个分支原来**既没归一化 base、也没带 protocol**，
        于是原生协议供应商（anthropic/google）在"会话只记了 model+providerId"时被当成 openai 格式发（400/404）。 */
-    if (p) return { providerId: p.id, providerName: p.name || p.id, base: endpointBase(p.base, p.protocol), apiKey: plainKeyById(p.id), model: mid, protocol: p.protocol || 'openai-completions' }
+    /* ★1203：协议按**这个模型**算（模型级可覆盖供应商级）；base 必须同源，否则拼错版本段 */
+    if (p) return { providerId: p.id, providerName: p.name || p.id, base: endpointBase(p.base, effectiveProtocol(p, mid)), apiKey: plainKeyById(p.id), model: mid, protocol: effectiveProtocol(p, mid) }
   }
   return null
 }
@@ -4547,13 +4639,18 @@ function createStreamFn(systemPrompt: string, sessionId: string, opts?: { llmOve
       const _prov = getState().providers.find(x => x.id === llmCfg.providerId) as any
       const _proxyUrl = String(_prov?.proxyUrl || '').trim()
       const _proxyFetch = _proxyUrl && /^https?:\/\//i.test(_proxyUrl) ? makeProxiedFetch(_proxyUrl) : undefined
-      /* ★1014j：SSE 落盘探针接入点 —— 开关文件存在（`<数据根>/.sse-dump`）才包一层；
-         默认不包：零开销、行为与之前完全一致（见 makeSseDumpFetch 注释）。 */
-      const _dumpOn = sseDumpWanted(sessionId)
-      /* ★1014p：剥离包在**最外层**（探针在内层）⇒ sse-dump 落盘的就是"真发出去的字节"。 */
+      /* Google 原生协议由 @google/genai 自己发请求，SDK 明确拒绝任何非全局的 fetch
+         （google-generative-ai.js:36 "Custom fetch is not supported by the Google Generative AI adapter"）。
+         所以这里的探针/推理剥离**只对 OpenAI 两套协议生效**：剥离规则认的是 messages[].reasoning_content，
+         Google 的 contents/parts 本来就没有这个字段（以前强行包一层只会让整轮必然失败）。
+         供应商代理对 Google 无法生效 —— 由 agentCompat 里那条守卫给出明确报错，绝不静默直连。 */
+      const _wrapFetchOk = protocol !== 'google-generative-ai'
+      const _dumpWanted = sseDumpWanted(sessionId)
+      const _dumpOn = _wrapFetchOk && _dumpWanted
       const _baseFetch = _dumpOn ? makeSseDumpFetch(sessionId, _proxyFetch) : _proxyFetch
-      const _fetchFinal = stripReasoningWanted() ? makeStripReasoningFetch(sessionId, _baseFetch) : _baseFetch
+      const _fetchFinal = _wrapFetchOk && stripReasoningWanted() ? makeStripReasoningFetch(sessionId, _baseFetch) : _baseFetch
       if (_dumpOn) sessionLog(sessionId, 'info', 'llm', 'SSE 探针已开：本轮上游原始响应会落盘到 data/logs/sse-dump-*.txt')
+      if (_wrapFetchOk === false && _dumpWanted) sessionLog(sessionId, 'warn', 'llm', 'SSE 探针不支持 Google 原生协议（SDK 不接受自定义 fetch），本轮未落盘')
 
       // ── C3 上下文压缩（请求期非破坏式）：产出"发给模型的消息视图"，原始 context.messages / transcript 不动 ──
       // 子流（成员派发/单聊）跳过：成员上下文由单聊记录自管且极短，压缩主会话摘要/存档/通知都不该被成员请求触发（0904）
@@ -5108,7 +5205,14 @@ ${_summary}${_quotesBlock}` }] }
       // 一旦已开始流式（start/delta 已转发）则不再重试，避免重复文本。SDK 自带重试显式关闭（maxRetries:0）。
       if (!opts?.sub) computeContextBreakdown(sessionId, (context?.systemPrompt || systemPrompt), splitToolsForRequest((context?.tools || []), lazyLoadedBySession.get(sessionId)), requestMessages)   // ★ 0929 刀③：按"实际发送"计量（懒包隐藏后别再算进圆环明细）
       // 子流（成员派发/单聊）共用主会话 sessionId：其重试通知不得进主时间线（0904 深夜实测发现：成员撞限流时'小螺丝 多次重试'错挂主 agent 气泡）
-      const notice = (phase: RetryPhase, att: number, max: number, reason?: string, delayMs?: number) => { if (!opts?.sub) emitLlmRetry(sessionId, phase, att, max, reason, delayMs) }
+      const notice = (phase: RetryPhase, att: number, max: number, reason?: string, delayMs?: number) => {
+        /* ★1204（老板实测："点了停止，过会儿又冒出重试块，一直卡在 1/4"）：
+           这一轮已取消 ⇒ **不许再产生重试态**。重试态的语义是"这一轮正在重试"，
+           取消之后再产生的那一条没有归属者（agent 已从 map 删除，不会再有收尾帧来清它）。
+           这不是兜底，是"取消 = 此轮不再有过程态"的定义。 */
+        if (opts?.sub || signal?.aborted) return
+        emitLlmRetry(sessionId, phase, att, max, reason, delayMs)
+      }
       // 0910 反馈10：重试过程必须进运行日志（原来只有"抛异常"分支写了一条 warn，error-事件分支与恢复/耗尽
       // 全都没日志 → 用户只见错误不见重试）。日志文案带次数与等待秒数，恢复/耗尽各有明确一行。
       const retryLog = (phase: RetryPhase, att: number, reason: string, _delayMs?: number) => {
@@ -5318,13 +5422,9 @@ ${_summary}${_quotesBlock}` }] }
           } as any
           let inner: any
           if (protocol === 'anthropic-messages') {
-            inner = effort
-              ? anthropicMessagesStream(piModel as any, piCtx, { ...piOpts, thinkingEnabled: true, effort: (effort === 'low' ? 'low' : effort === 'medium' ? 'medium' : 'high') as any })
-              : anthropicMessagesStream(piModel as any, piCtx, piOpts)
+            inner = anthropicMessagesStream(piModel as any, piCtx, piOpts, effort)
           } else if (protocol === 'google-generative-ai') {
-            inner = effort
-              ? googleGeminiStream(piModel as any, piCtx, { ...piOpts, thinking: { enabled: true, level: (effort === 'low' ? 'LOW' : effort === 'medium' ? 'MEDIUM' : 'HIGH') as any } })
-              : googleGeminiStream(piModel as any, piCtx, piOpts)
+            inner = googleGeminiStream(piModel as any, piCtx, piOpts, effort)
           } else if (protocol === 'openai-responses') {
             inner = openaiResponsesStream(piModel as any, piCtx, { ...piOpts, reasoningEffort: (effort || undefined) as any })
           } else {
@@ -5409,7 +5509,7 @@ ${_summary}${_quotesBlock}` }] }
             notice('retry', attempt, _cap1, terminalErr || 'stream ended unexpectedly', delayMs)
             retryLog('retry', attempt, terminalErr || '连接中断')
             await sleepBackoff(attempt, signal)
-            if (signal?.aborted) { stream.push({ type: 'error', reason: 'aborted', error: failMsg('[aborted]', 'aborted', '已停止') }); break }
+            if (signal?.aborted) { clearRetryState(sessionId); stream.push({ type: 'error', reason: 'aborted', error: failMsg('[aborted]', 'aborted', '已停止') }); break }
             continue
           }
           /* ★0929c：人话归类优先按错误轨迹里第一个确定性错误（429/400…），不再被最后一轮的
@@ -5452,7 +5552,7 @@ ${_summary}${_quotesBlock}` }] }
             sessionLog(sessionId, 'warn', 'llm', `${_why2} → 按本轮上限 ${_cap2} 次重试，第 ${attempt}/${_cap2} 次即将开始（等待 ${backoffSeconds(attempt)} 秒）: ${em}`)
             notice('retry', attempt, _cap2, em, backoffSeconds(attempt) * 1000)
             await sleepBackoff(attempt, signal)
-            if (signal?.aborted) { stream.push({ type: 'error', reason: 'aborted', error: failMsg('[aborted]', 'aborted', '已停止') }); break }
+            if (signal?.aborted) { clearRetryState(sessionId); stream.push({ type: 'error', reason: 'aborted', error: failMsg('[aborted]', 'aborted', '已停止') }); break }
             continue
           }
           sessionLog(sessionId, 'error', 'llm', `流式响应异常中断: ${em}`)
@@ -8569,15 +8669,26 @@ function createSession(title?: string, workDir?: string, presetId?: string, syst
     try {
       fs.mkdirSync(_dirAbs, { recursive: true })
       resolvedWorkDir = workDir.trim()
-      /* ★c1：默认 AGENT.md（设置 → 人格）—— 只有"刚创建的空目录 + chat_* 自动工作区 + 模板非空"才写。
-         用户手动指定的项目目录不写（那是别人的仓库，往里塞一个我们生成的文件没道理）。 */
-      if (!_dirExisted && isChatWorkDir(_dirAbs)) {
+      /* ★1204（老板定）：AGENT.md / NIS-notes.md 是**整个项目公用一份**的纪律与档案文件 ——
+         所以"新建 chat_* 目录时写"这件事本身不成立（chat_* 是一次性聊天目录，不是项目）。
+         现在的口径：
+           · **项目目录**（用户指定的工作区，含团队项目根）⇒ 建会话时确保这两份存在（**已存在就不动**，
+             绝不覆盖用户/团队已经维护的内容）；
+           · **聊天目录**（chat_*）⇒ 两份都不创建（老板原话：聊天里创建对话不用创建 NIS-notes.md）。
+         判据用 isChatWorkDir（与"删除工作区"同口径），不猜。 */
+      if (!isChatWorkDir(_dirAbs)) {
         try {
-          const _r = writeDefaultAgentMd(_dirAbs)
-          if (_r.chars > 0) console.log('[session.create] 已复制默认 AGENT.md：' + _r.path + '（' + _r.chars + ' 字）')
+          const _a = ensureAgentMd(_dirAbs)
+          if (_a.chars > 0) console.log('[session.create] 已创建项目 AGENT.md：' + _a.path + '（' + _a.chars + ' 字）')
         } catch (e2) {
           /* 写 AGENT.md 失败不许拦住建会话（它只是个纪律文件，不是命脉） */
-          console.warn('[session.create] 默认 AGENT.md 写入失败（已忽略）:', e2)
+          console.warn('[session.create] 项目 AGENT.md 写入失败（已忽略）:', e2)
+        }
+        try {
+          const _n = ensureProjectNote(_dirAbs)
+          if (_n.created) console.log('[session.create] 已创建项目档案：' + _n.path)
+        } catch (e3) {
+          console.warn('[session.create] 项目档案创建失败（已忽略）:', e3)
         }
       }
     } catch (e) {
@@ -8709,6 +8820,35 @@ function writeDefaultAgentMd(dir: string): { ok: boolean; path: string; chars: n
   fs.mkdirSync(absDir, { recursive: true })
   fs.writeFileSync(abs, DEFAULT_AGENT_MD_HEADER + body + '\n', 'utf8')
   return { ok: true, path: abs, chars: body.length }
+}
+
+/** ★1204（老板定）：项目目录里的 AGENT.md —— **已存在就不动**（项目是公用的，用户/团队可能已经维护过）。
+ *  与 writeDefaultAgentMd 的分工：那个是"设置里改完推给已有会话"的显式动作（覆盖写）；
+ *  这个只在建会话时"确保存在"，绝不覆盖。 */
+function ensureAgentMd(dir: string): { ok: boolean; path: string; chars: number; skipped?: string } {
+  const wd = String(dir || '').trim()
+  if (!wd) return { ok: false, path: '', chars: 0, skipped: 'no-dir' }
+  const abs = path.join(path.resolve(wd), 'AGENT.md')
+  if (fs.existsSync(abs)) return { ok: true, path: abs, chars: 0, skipped: 'exists' }
+  return writeDefaultAgentMd(wd)
+}
+
+/** ★1204（老板定）：项目档案 NIS-notes.md —— 项目目录里不存在就建一份**空骨架**（与 project_note 的节序一致）。
+ *  口径：整个项目共用一份，所以只在该项目**第一次**建会话时生成；已存在一律不动。 */
+function ensureProjectNote(dir: string): { created: boolean; path: string } {
+  const wd = String(dir || '').trim()
+  if (!wd) return { created: false, path: '' }
+  const abs = path.join(path.resolve(wd), PROJECT_NOTE_FILE)
+  if (fs.existsSync(abs)) return { created: false, path: abs }
+  const body = [
+    '# 项目档案（NiusDream 自动维护）',
+    '',
+    '> 同一工作区的所有对话共享这份档案；新窗口会自动在系统提示里看到它的「档案卡」（体量+各节行范围+最近任务）——要细节用 project_note(action="read", section="…") 按节取，**别整份读**。',
+    '',
+    ...NOTE_SECTIONS.flatMap((s) => [`## ${s}`, '（暂无）', '']),
+  ].join('\n')
+  fs.writeFileSync(abs, body, 'utf8')
+  return { created: true, path: abs }
 }
 /** 纪律分档设置值（auto/full/lite；脏值一律回落 auto） */
 function chatDisciplineMode(): 'auto' | 'full' | 'lite' {
@@ -8983,11 +9123,11 @@ function resolveTeamMemberModel(member: { modelMode?: string; modelId?: string }
       return {
         providerId: prov.id,
         providerName: prov.name,
-        base: endpointBase(prov.base, prov.protocol),
+        base: endpointBase(prov.base, effectiveProtocol(prov, mid)),
         apiKey: plainKeyById(prov.id),        // ★ 1001：取明文（原为 prov.apiKey = 落盘密文，成员子流必 401）
         model: mid,
-        // 0910：成员独立模型同带协议（原生协议供应商成员请求不能退回 openai 格式）
-        protocol: prov.protocol || 'openai-completions',
+        // 0910/★1203：成员独立模型按**该模型的有效协议**（原生协议供应商成员请求不能退回 openai 格式）
+        protocol: effectiveProtocol(prov, mid),
       }
     }
   }
@@ -9897,16 +10037,32 @@ function noticeMembersOf(session: any, m: any): { noticeMembers?: Array<{ id: st
 /** ★1128：团队回归卡的结构化事实 —— 后端写在消息 `_inject.report` 上（随会话落盘）。
  *  **原样透传**：缺哪个字段就不出现哪个字段，绝不在这里补默认值（前端同样不补）。
  *  `members` 里的结论（success/fail/blocked）是写侧按 `stageReturnResult` 唯一映射算好的。 */
-function teamReturnReportOf(m: any): { okCount?: number; failCount?: number; pendingCount?: number; members?: any[] } {
+function teamReturnReportOf(session: any, m: any): { okCount?: number; failCount?: number; pendingCount?: number; members?: any[] } {
   const report = (m as any)?._inject?.report
   if (!report || typeof report !== 'object') return {}
   const members = Array.isArray(report.members) ? report.members : undefined
   if (typeof report.okCount !== 'number' || typeof report.failCount !== 'number' || !members) return {}
+  /* ★1151（老板实测："回归卡那一行是空的"）：`report` 是**结算那一刻写死在消息里**的，
+     之后给 members 加的 `spend`（本轮结算）对**旧卡**永远不存在 ⇒ 旧卡那一格一直是空的。
+     这里在**投影出口**按当前账本补一次：数据仍然只来自后端账本（attributableUsage 按 request 归属），
+     前端照旧只渲染 —— 不是前端估算，也不是回填写死的假值。 */
+  const withSpend = (() => {
+    const host: any = session?.teamId ? teamV2HostFor(session) : undefined
+    if (!host?.ledger) return members
+    let att: any = null
+    try { att = host.ledger.attributableUsage() } catch { return members }
+    if (!att?.byRequest) return members
+    return members.map((x: any) => {
+      const u = att.byRequest[String(Number(x?.requestId))]
+      if (!u) return x
+      return { ...x, spend: { calls: u.calls, withReceipt: u.withReceipt, total: u.input + u.output, input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite } }
+    })
+  })()
   /* ★1130：第三档「待你审核」也原样透传（老批次没有这个字段 ⇒ 不出现，不补 0）。 */
   return {
     okCount: report.okCount, failCount: report.failCount,
     ...(typeof report.pendingCount === 'number' ? { pendingCount: report.pendingCount } : {}),
-    members,
+    members: withSpend,
   }
 }
 /** ★1025：注入事件的结构化元信息（每会话 FIFO）——`fireBgResume` 登记，`message_start` 消费后写进消息 `_inject`。
@@ -10242,8 +10398,17 @@ function makeShouldStopAfterTurn(sessionId: string, getAgent: () => Agent | unde
     if (_s3bIsMember) {
       const _s3bWantMore = (st?.message as any)?.stopReason === 'toolUse'
       /* 成员：模型说完了 ⇒ 真的结束（stop/length 都算说完；error/aborted 在 pi 里提前 hard-exit 走不到这里；
-         pending/deferred 是类型保留值，agent-loop.js 全文 0 次出现）。要工具时 = toolUse ⇒ 继续。 */
-      if (!_s3bWantMore) return true
+         pending/deferred 是类型保留值，agent-loop.js 全文 0 次出现）。要工具时 = toolUse ⇒ 继续。
+         ③ 但**还有没送达的用户补充时先不收尾**：pi 紧接着就会轮询插话队列（agent-loop.js:186），
+            补充在**同一个 run** 里被取走 ⇒ 不开新轮、不丢内容、也不用等下一段回复。
+            判据是后端事实（账本里未消费 + 本轮消息里没有它的注入凭据），不是时间、不是文案。 */
+      if (!_s3bWantMore) {
+        if (hasUndeliveredTeamNotes(sessionId, (st as any)?.newMessages)) {
+          sessionLog(sessionId, 'info', 'lifecycle', '[团队V2] 本轮还有未送达的用户补充 → 先不收尾，让 pi 再取一次插话队列')
+          return false
+        }
+        return true
+      }
     }
     /* ↓↓↓ 以下主 agent 护栏行为**与 s3 之前逐行一致**（s3 曾误把上面那句放在这里，已撤回） */
     const wantMore = (st?.message as any)?.stopReason === 'toolUse'
@@ -10694,6 +10859,31 @@ function getOrCreateAgent(sessionId: string): Agent {
        不存在"没有 V2 就走 V1 工具集"的岔路。 */
     const v2host = session && !_isMemberSubSession ? ensureTeamV2Host(session) : undefined
     if (v2host && teamDef && !_isMemberSubSession) {
+      /** ★1133：**判据结构的唯一一份定义** —— dispatch / plan / revise 三处共用。
+          以前 plan 自带一份「可选、且没有 ui」的副本，两套口径必然漂移：plan 能登记无判据草稿，
+          start 却拒绝开工 ⇒ 自动派单手上是一批「开不了工、也改不了」的草稿（老板实测）。 */
+      const verifySchema = TbType.Object({
+        files: TbType.Optional(TbType.Array(TbType.Object({
+          path: TbType.String({ description: '相对项目根的产物路径（如 docs/x.md）' }),
+          contains: TbType.Optional(TbType.String({ description: '文件里必须出现的片段（如 border-radius），不确定就省略' })),
+        }), { minItems: 1, maxItems: 20 })),
+        command: TbType.Optional(TbType.String({ description: '交付后在该单工作区自动执行的检查命令，退出码 0 = 通过（如 npm run typecheck）' })),
+        /* ★1129（老板拍板"界面由 AI 判断并交付"）：界面判据 —— 后端自己开页面核，
+           不靠人目测、也不靠模型看图。发现"报错 / 排版撑出屏幕 / 关键元素没生效"就判不过。 */
+        ui: TbType.Optional(TbType.Object({
+          url: TbType.String({ description: '要检查的页面（http/https，如 dev 前端 http://127.0.0.1:5174/）' }),
+          ready: TbType.Optional(TbType.String({ description: '等这个 CSS 选择器出现再检查（如 .agent-modal），省略就等页面 load' })),
+          noConsoleError: TbType.Optional(TbType.Boolean({ description: 'console 出现 [error]/[pageerror] 就判不过（默认开）' })),
+          noOverflow: TbType.Optional(TbType.Boolean({ description: '页面横向溢出就判不过（默认开，抓"排版乱/撑出屏幕"）' })),
+          expect: TbType.Optional(TbType.Array(TbType.Object({
+            selector: TbType.String({ description: 'CSS 选择器（要改的那些元素）' }),
+            text: TbType.Optional(TbType.String({ description: '该元素文案必须包含这段文字' })),
+            visible: TbType.Optional(TbType.Boolean({ description: '默认要求可见' })),
+          }), { minItems: 1, maxItems: 10 })),
+          shot: TbType.Optional(TbType.String({ description: '截图落盘路径（相对工作区，如 docs/x/shots/a.png）—— 纯证据，随交付给人看' })),
+        }, { additionalProperties: false })),
+        timeoutMs: TbType.Optional(TbType.Integer({ minimum: 1000, maximum: 600000, description: '命令超时毫秒，默认 120000' })),
+      }, { additionalProperties: false })
       const schema = TbType.Object({ tasks: TbType.Array(TbType.Object({
         quote: TbType.String({ minLength: 1, maxLength: 2000, description: '逐字引用用户**表达实质需求**的那段原话（含具体问题/现象/期望结果），可引用本会话更早的用户消息；同一段被多个工单复用是允许的。一轮里说了多个问题且分开派单时，每单摘对应那一段，不要整条照搬、也不要摘成泛泛一句。**授权/推进语不算需求原话**：「派人去查吧」「你可以再让他们深入去查」「去做吧」「你去安排」这类必须回溯到描述该问题的那条消息再摘。' }),
         title: TbType.String({ minLength: 1, maxLength: 240 }),
@@ -10710,28 +10900,7 @@ function getOrCreateAgent(sessionId: string): Agent {
         /* ★1124（老板拍板）：**可执行判据**。用户不写命令 —— 由你从用户原话里推。
            ★1129c（老板拍板方案 A：「判据必填」）：**必填**。没有判据的单交付后只能停在待验收等人工
            （真机 #12/#13 就这样卡了 18 小时），所以在派单口直接拒收，不让它进队列。 */
-        verify: TbType.Object({
-          files: TbType.Optional(TbType.Array(TbType.Object({
-            path: TbType.String({ description: '相对项目根的产物路径（如 docs/x.md）' }),
-            contains: TbType.Optional(TbType.String({ description: '文件里必须出现的片段（如 border-radius），不确定就省略' })),
-          }), { minItems: 1, maxItems: 20 })),
-          command: TbType.Optional(TbType.String({ description: '交付后在该单工作区自动执行的检查命令，退出码 0 = 通过（如 npm run typecheck）' })),
-          /* ★1129（老板拍板"界面由 AI 判断并交付"）：界面判据 —— 后端自己开页面核，
-             不靠人目测、也不靠模型看图。发现"报错 / 排版撑出屏幕 / 关键元素没生效"就判不过。 */
-          ui: TbType.Optional(TbType.Object({
-            url: TbType.String({ description: '要检查的页面（http/https，如 dev 前端 http://127.0.0.1:5174/）' }),
-            ready: TbType.Optional(TbType.String({ description: '等这个 CSS 选择器出现再检查（如 .agent-modal），省略就等页面 load' })),
-            noConsoleError: TbType.Optional(TbType.Boolean({ description: 'console 出现 [error]/[pageerror] 就判不过（默认开）' })),
-            noOverflow: TbType.Optional(TbType.Boolean({ description: '页面横向溢出就判不过（默认开，抓"排版乱/撑出屏幕"）' })),
-            expect: TbType.Optional(TbType.Array(TbType.Object({
-              selector: TbType.String({ description: 'CSS 选择器（要改的那些元素）' }),
-              text: TbType.Optional(TbType.String({ description: '该元素文案必须包含这段文字' })),
-              visible: TbType.Optional(TbType.Boolean({ description: '默认要求可见' })),
-            }), { minItems: 1, maxItems: 10 })),
-            shot: TbType.Optional(TbType.String({ description: '截图落盘路径（相对工作区，如 docs/x/shots/a.png）—— 纯证据，随交付给人看' })),
-          }, { additionalProperties: false })),
-          timeoutMs: TbType.Optional(TbType.Integer({ minimum: 1000, maximum: 600000, description: '命令超时毫秒，默认 120000' })),
-        }, { additionalProperties: false }),
+        verify: verifySchema,
         /* ★1124：这单跟该成员上一单**无关**时置 true —— 派单前给它开新段（旧段归档、只带账本事实做交接）。
            拿不准就不填（默认沿用当前段）；判断依据用 team_v2_status 的 members 字段。 */
         freshSession: TbType.Optional(TbType.Boolean({ description: 'true = 这单与该成员上一单无关，派单前给它开新对话（旧段归档）。' })),
@@ -10751,6 +10920,7 @@ function getOrCreateAgent(sessionId: string): Agent {
       const tool: AgentTool<typeof schema> = {
         name: 'team_v2_dispatch', label: '团队收单并派发', parameters: schema,
         description: '仅在用户明确要求团队执行时提交。授权来自当前用户轮，quote 来自表达任务内容的用户消息；接受后异步执行，不用重派。用户同一句话里说了先后顺序时，用 after（本次第几项）或 dependsOn（已有需求单号）随派工一起声明依赖，不要先派再补。'
+          + '★规矩（老板 1204 定）：**一条 task = 一个成员的一件活**。用户一轮里提了多件互不依赖的事（多个现象/多处改动），必须**一次拆成多条 tasks 一起派**并行跑；严禁一次只派一条、等回归再派下一条（那是串行，白等）。只有确实只有一件独立任务时才允许 tasks 只有 1 项。'
           + '**verify 是必填的可执行判据**，你自己从用户原话里推（用户不会写命令），按这张单"交付物是什么"选：'
           + '① 改代码/写脚本 → 填 command（如 npm run type-check / node 测试脚本），跑通才算过；产物是某个文件也可以同时填 files。'
           + '② 写文档/文案 → 填 files（path + contains 关键要点），文件存在且含要点才算过。'
@@ -10778,28 +10948,33 @@ function getOrCreateAgent(sessionId: string): Agent {
         },
       }
       /* ★1128（施工单 08）：**草稿态**。`team_v2_plan` 只登记、不开工；`team_v2_start` 才是开工。
-         一个工具一个语义：dispatch = 收单即派工；plan = 收单不派工。用户先看清单再放行时用这两个。 */
-      const draftVerify = TbType.Optional(TbType.Object({
-        files: TbType.Optional(TbType.Array(TbType.Object({
-          path: TbType.String({ description: '相对项目根的产物路径（如 docs/x.md）' }),
-          contains: TbType.Optional(TbType.String({ description: '文件里必须出现的片段' })),
-        }), { minItems: 1, maxItems: 20 })),
-        command: TbType.Optional(TbType.String({ description: '交付后在项目根执行的检查命令，退出码 0 = 通过' })),
-        timeoutMs: TbType.Optional(TbType.Integer({ minimum: 1000, maximum: 600000 })),
-      }, { additionalProperties: false }))
+         一个工具一个语义：dispatch = 收单即派工；plan = 收单不派工。用户先看清单再放行时用这两个。
+          ★1133（老板实测：自动唤醒后 7 条草稿一条也开不了工）：**判据在 plan 也是必填** ——
+         草稿是"还没派出去的单"，不是"可以没有判据的单"。原来这里自带一份 Optional 且没有 ui 的
+         副本，于是"plan 能登记 / start 拒绝开工"两套口径打架，自动唤醒轮手上全是死单。
+         现在与 dispatch 共用 `verifySchema`：登记口就把没有判据的单挡在门外。 */
       const planSchema = TbType.Object({ tasks: TbType.Array(TbType.Object({
         quote: TbType.String({ minLength: 1, maxLength: 2000, description: '逐字引用用户表达实质需求的那段原话' }),
         title: TbType.String({ minLength: 1, maxLength: 240 }),
         acceptance: TbType.String({ minLength: 1, maxLength: 2000 }),
-        verify: draftVerify,
+        verify: verifySchema,
       }), { minItems: 1, maxItems: 100 }) })
       const planTool: AgentTool<typeof planSchema> = {
         name: 'team_v2_plan', label: '登记需求草稿（不开工）', parameters: planSchema,
-        description: '只把需求登记成**草稿**：不开工、不派给任何人、**不会**自动开工。用户说"先列一下要做哪些/先别急着派"时用。真要开工用 team_v2_start 并指定成员。',
+        description: '只把需求登记成**草稿**：不开工、不派给任何人、**不会**自动开工。用户说"先列一下要做哪些/先别急着派"时用。真要开工用 team_v2_start 并指定成员。'
+          + '**verify 与派单同样必填**（草稿只是"还没放行"，不是"可以没有判据"）：改代码填 command、改界面填 ui、写文档填 files；判据不确定就先别登记这条。',
         async execute(_callId, args) {
           if (!session?.mainRunning || session.sidebarTurnSource !== 'user') throw new Error('只有前台用户轮可以登记需求草稿')
           const messageId = sessionTurnBase.get(sessionId)
           if (!messageId) throw new Error('当前轮没有可引用的用户消息')
+          /* ★1133：**判据必填在登记口就校验**（与 dispatch 同一道门）。工具 schema 只给模型看，
+             后端不按 schema 拒收 —— 光把 verify 标成必填挡不住"漏填"，草稿照样进账本。 */
+          const tasks = Array.isArray((args as any)?.tasks) ? (args as any).tasks : []
+          for (const [i, task] of tasks.entries()) {
+            if (!task?.verify) {
+              throw new Error(`第 ${i + 1} 项「${String(task?.title || '').slice(0, 30)}」没有判据（verify）：草稿同样要求可执行判据（改代码填 command、改界面填 ui、写文档填 files），否则开工时必然卡住。请补上再登记。`)
+            }
+          }
           const receipt = v2host.planRequests(messageId, args.tasks)
           return { content: [{ type: 'text', text: JSON.stringify(receipt) }] }
         },
@@ -10837,7 +11012,12 @@ function getOrCreateAgent(sessionId: string): Agent {
         name: 'team_v2_withdraw', label: '撤回需求', parameters: withdrawSchema,
         description: '撤回**草稿**或**排队中**的需求（还没开工 / 还没跑）。运行中或待验收的单会被拒绝——那种要用 team_v2_cancel（会真停执行器）。',
         async execute(_callId, args) {
-          if (!session?.mainRunning || session.sidebarTurnSource !== 'user') throw new Error('只有前台用户轮可以撤回需求')
+          /* ★1133（老板实测：自动唤醒轮撤不掉草稿 —— "只有前台用户轮可以撤回需求"）：
+             撤回草稿/排队中的单**不碰任何执行器**，自动唤醒轮也该能做（否则无判据的死单只能干等）。
+             运行中 / 待验收的撤回仍然只有前台用户轮能做（那会真停执行器）。 */
+          const wake = (session as any)?.autoDispatchWake
+          const autoWake = session?.sidebarTurnSource === 'notice' && !!wake && Number.isFinite(Number(wake.at)) && Date.now() - Number(wake.at) < 10 * 60_000
+          if (!session?.mainRunning || (session.sidebarTurnSource !== 'user' && !autoWake)) throw new Error('只有前台用户轮可以撤回需求')
           const result = v2host.withdrawRequest(args)
           return { content: [{ type: 'text', text: JSON.stringify(result) }] }
         },
@@ -10862,23 +11042,32 @@ function getOrCreateAgent(sessionId: string): Agent {
         name: 'team_v2_status', label: '查看团队进度', parameters: statusSchema,
         description: '读取本团队会话的工单阶段、最新证据状态，以及**每个成员最近一单**（title/phase/rounds）——判断「新任务跟这个成员上次做的有没有关联」就用 members 里的依据；上一单 rounds=3 且没过 ⇒ 下次派给它要开新段。只读，不派工、不复验。submitted 是待验收，accepted 是报告已通过，不代表功能验收通过。',
         async execute(_callId, args) {
-          const result = v2host.stageReport(args.afterId)
+          const result = await v2host.stageReport(args.afterId)
           return { content: [{ type: 'text', text: JSON.stringify(result) }] }
         },
       }
       const reviseSchema = TbType.Object({
         requestId: TbType.Integer({ minimum: 1, description: '要追加/改验收的需求单编号' }),
-        acceptance: TbType.String({ description: '这一版的要求/验收文本（完整表述，不是补丁片段）' }),
-        quote: TbType.String({ description: '逐字引用用户表达本次补充的原话片段，必须出现在本用户消息里' }),
+        acceptance: TbType.Optional(TbType.String({ description: '这一版的要求/验收文本（完整表述，不是补丁片段）。只补判据时可以省略 —— 省略即沿用当前版本' })),
+        verify: TbType.Optional(verifySchema),
+        quote: TbType.Optional(TbType.String({ description: '逐字引用用户表达本次补充的原话片段，必须出现在本用户消息里（自动唤醒轮省略）' })),
       }, { additionalProperties: false })
       const reviseTool: AgentTool<typeof reviseSchema> = {
-        name: 'team_v2_revise', label: '追加或修改需求要求', parameters: reviseSchema,
-        description: '仅在用户明确要求对某条需求追加要求或修改验收时调用。**没开工（草稿 / 排队中）可以直接改**：后端会撤回旧排队、版本 +1 并按原成员重派，不用先结算；已经开工（执行中 / 待验收 / 中断待核）要先结算再改。原话与历史版本不会被覆盖，本次来源逐字保存。',
+        name: 'team_v2_revise', label: '追加或修改需求要求',
+        parameters: reviseSchema,
+        description: '仅在用户明确要求对某条需求追加要求或修改验收时调用；**自动唤醒轮里发现草稿没有判据时，也用它补判据**。'
+          + '**没开工（草稿 / 排队中）可以直接改**：后端会撤回旧排队、版本 +1 并按原成员重派，不用先结算；已经开工（执行中 / 待验收 / 中断待核）要先结算再改。'
+          + '补判据只填 requestId + verify（改代码填 command、改界面填 ui、写文档填 files），acceptance 省略即沿用原文。原话与历史版本不会被覆盖。',
         async execute(_callId, args) {
-          if (!session?.mainRunning || session.sidebarTurnSource !== 'user') throw new Error('只有前台用户轮可以追加需求')
-          const messageId = sessionTurnBase.get(sessionId)
+          /* ★1133：自动唤醒轮必须能补判据 —— 否则"草稿缺判据"就是死局（老板实测：两轮唤醒都空转）。
+             凭据与 team_v2_start 同一条（tick 写下的 `autoDispatchWake`，10 分钟内有效）。 */
+          const wake = (session as any)?.autoDispatchWake
+          const autoWake = session?.sidebarTurnSource === 'notice' && !!wake && Number.isFinite(Number(wake.at)) && Date.now() - Number(wake.at) < 10 * 60_000
+          if (!session?.mainRunning || (session.sidebarTurnSource !== 'user' && !autoWake)) throw new Error('只有前台用户轮（或自动唤醒轮）可以追加需求')
+          const messageId = sessionTurnBase.get(sessionId) || (autoWake ? `auto:idle:${Number(wake.at)}` : '')
           if (!messageId) throw new Error('当前轮没有可引用的用户消息')
-          const result = v2host.reviseRequest({ requestId: args.requestId, acceptance: args.acceptance, messageId, quote: args.quote })
+          if (!args.acceptance && !args.verify) throw new Error('至少要改一样：acceptance（要求文本）或 verify（判据）')
+          const result = v2host.reviseRequest({ requestId: args.requestId, acceptance: args.acceptance, messageId, quote: args.quote, verify: args.verify })
           /* ★1128k：未开工改需求会**顺带重派**（账本一个事务），这里把重派结果一并告诉模型 ——
              文案说的是"版本 +1 并重派"，工具返回就得对得上（否则模型会以为还要再派一次）。 */
           const attempt = (result as any).attempt
@@ -10940,7 +11129,7 @@ function getOrCreateAgent(sessionId: string): Agent {
             ids = v2host.ledger.pendingRecoveryAttempts()
           }
           if (!ids.length) throw new Error('当前没有待重试的中断执行')
-          const result = v2host.confirmRecovery(
+          const result = await v2host.confirmRecovery(
             ids,
             'AI 自动收尾（团队）',
             '按 OS 事实确认旧进程已退出' + (picks.length ? `；带回 ${picks.length} 个沙箱文件` : ''),
@@ -11092,7 +11281,10 @@ function getOrCreateAgent(sessionId: string): Agent {
         systemPrompt: sys,
         /* ★1128：先分级（副作用工具标 sequential，pi 自己串行），再套并行闸门
            （只读工具并行但最多 DEFAULT_TOOL_GATE_LIMIT 个，pi 自己没有有界池） */
-        tools: createToolGate(DEFAULT_TOOL_GATE_LIMIT)(applyExecutionModes([...finalTools, ...teamTools])),
+        /* ★1142（老板拍板）：成员子会话额外挂一个"声明做不了"的工具 —— 成员明明做不了
+           （缺前置素材 / 环境不可用 / 能力不足）却硬交一个空结果，后端只能按"交付不合格"打回三次。
+           这个工具让**阻塞原因变成结构化事实**（枚举 kind + 必填理由），后端据此一次判失败并如实上报。 */
+        tools: createToolGate(DEFAULT_TOOL_GATE_LIMIT)(applyExecutionModes([...finalTools, ...teamTools, ...(_isMemberSubSession ? [buildMemberBlockedTool(sessionId)] : [])])),
       },
       sessionId,
       // 工具循环收敛（0909④ 软段制）：30 轮不再是终点而是"段"，段间注入模型可见续跑指令自动开下一段；
@@ -12548,6 +12740,68 @@ function askUser(sessionId: string, questions: Array<{ question: string; options
   })
 }
 
+/** ★1142（老板拍板）：成员"这一单做不了"的**结构化声明**（不是从报告文案里猜）。
+ *
+ *  为什么要它：实测 #5 —— 成员在会话里说了"内置浏览器壳连不上，做不了"，但交付时没声明任何东西，
+ *  后端只看到判据要求的 `docs/shots/3366.png` 不存在 ⇒ 按"交付不合格"打回，连打 3 次全是同一个原因。
+ *
+ *  纪律：
+ *   · `kind` 是**枚举**（缺素材 / 环境不可用 / 能力不足），不是自然语言 ⇒ 后端不用猜文案；
+ *   · `reason` 必填且至少 8 个字符 —— 空理由不算声明（成员不能点一下就"免责"）；
+ *   · 声明只对**当前这一单**有效（按 attemptId 落，一次性，交付即消费）；
+ *   · 声明不会让这一单"变成通过"——后端拿到后**直接判失败**并如实上报原因，
+ *     要不要重派由人 / 主 agent 看理由再决定（这才是"条件不足就别烧三轮"的正确形状）。
+ */
+const memberBlockedDeclarations = new Map<number, { kind: 'missing-input' | 'env' | 'capability'; reason: string; at: number }>()
+
+/** 成员这一单的阻塞声明（交付收尾时读一次，读即消费）。 */
+export function takeMemberBlocked(attemptId: number): { kind: 'missing-input' | 'env' | 'capability'; reason: string } | null {
+  const hit = memberBlockedDeclarations.get(attemptId)
+  if (!hit) return null
+  memberBlockedDeclarations.delete(attemptId)
+  return { kind: hit.kind, reason: hit.reason }
+}
+
+function buildMemberBlockedTool(sessionId: string): AgentTool<any> {
+  return {
+    name: 'team_v2_blocked',
+    label: '声明这一单做不了',
+    description:
+      '当这一单你**确实做不了**时调用（缺前置素材 / 环境不可用 / 能力或工具不够），不要硬交一个空结果。'
+      + '调用后台端会把这一单直接判失败并把你写的理由如实上报给用户，**不会再打回重试**。'
+      + '只有在你能给出明确证据时用：能修的问题（写错文件、测试没过）应该先自己修。',
+    parameters: Type.Object({
+      kind: Type.Union([
+        Type.Literal('missing-input'),   // 任务需要的前置素材根本不存在
+        Type.Literal('env'),             // 环境不可用：浏览器/依赖/权限/网络打不通
+        Type.Literal('capability'),      // 明确判定自己做不到
+      ], { description: '阻塞类型：missing-input=缺前置素材，env=环境不可用，capability=能力/工具不足' }),
+      reason: Type.String({ description: '一句话说清是什么挡住了你（至少 8 个字，会原样上报给用户）' }),
+      evidence: Type.Optional(Type.String({ description: '可选：证据（报错原文、跑过的命令输出、缺哪个文件）' })),
+    }, { additionalProperties: false }),
+    execute: async (_callId: string, args: any) => {
+      const att = teamAttemptOf(sessionId)
+      if (!att) return { content: [{ type: 'text' as const, text: '这个工具只在团队派单的执行轮里可用（当前没有绑定到任何需求单）。' }] }
+      const kind = String(args?.kind || '')
+      const reason = String(args?.reason || '').trim()
+      if (!['missing-input', 'env', 'capability'].includes(kind)) {
+        return { content: [{ type: 'text' as const, text: 'kind 必须是 missing-input / env / capability 之一。' }], isError: true }
+      }
+      if (reason.length < 8) {
+        return { content: [{ type: 'text' as const, text: 'reason 太短：请写清是什么挡住了你（至少 8 个字）。' }], isError: true }
+      }
+      const ev = String(args?.evidence || '').trim()
+      memberBlockedDeclarations.set(att.attemptId, { kind: kind as any, reason: reason + (ev ? `（证据：${ev.slice(0, 1_500)}）` : ''), at: Date.now() })
+      return {
+        content: [{
+          type: 'text' as const,
+          text: `已记录：这一单会直接判失败（${kind}）并把原因上报：${reason}。你不用再产出任何东西了，直接结束这一轮就行。`,
+        }],
+      }
+    },
+  }
+}
+
 /** 询问卡工具（Agent 注册，让 AI 可以主动问用户问题） */
 function buildAskUserTool(sessionId: string): AgentTool<any> {
   return {
@@ -13196,6 +13450,18 @@ function teamReturnPublicMessage<T>(message: T): T {
      用正文告诉用户"），正文不该出现在对话流里，更不该被画成用户气泡。
      这里只对投影生效：模型上下文和落盘 transcript 一个字不动。 */
   if (m?.role === 'user' && m?._inject?.kind === 'team_awaiting') return { ...m, content: [] }
+  /* ★1133（老板："自动派单应该以内联通知的形态出现，不要以用户通知出现"）：
+     自动唤醒那段是给主 agent 的操作指令（看成员负载 → 按职责成批派单），用户不需要念它。
+     投影清正文 ⇒ 对话流里只剩「自动派单」那一条内联通知；模型上下文与落盘 transcript 一字不动。
+     ⚠️ 老数据（1133 之前落盘的）`_inject.kind` 记的是 'notice'，身份只能按正文前缀认 ——
+     与 `injectLabelOf` 的「前缀只服务老数据」同一个口径，否则老板刚看到的那条会一直留在界面上。 */
+  if (m?.role === 'user' && m?._inject) {
+    const kind = String(m._inject.kind || '')
+    const text = typeof m.content === 'string'
+      ? m.content
+      : Array.isArray(m.content) ? m.content.filter((c: any) => c?.type === 'text').map((c: any) => String(c.text || '')).join('') : ''
+    if (kind === 'auto_dispatch' || (kind === 'notice' && text.trimStart().startsWith('【自动派单'))) return { ...m, content: [] }
+  }
   return message
 }
 
@@ -13314,7 +13580,7 @@ function injectSessionNotice(sessionId: string, text: string, meta?: NoticeMeta)
      这里 `sessionAgentBusy()===false` 已经明确告诉我们"上一轮结束了"——就用它登记 `merge:false`，
      `message_start` 消费（`takeInjectMeta`）后随消息落盘，历史投影读到的是同一个事实。
      忙的那条分支不入队不开轮（等 `drainBgNotices` 用 steer 并进当轮，merge 由那边给定 true）。 */
-  pushInjectMeta(sessionId, { merge: false, at: Date.now(), kind: 'notice', ...(ids?.length ? { memberIds: ids.map(String) } : {}) })
+  pushInjectMeta(sessionId, { merge: false, at: Date.now(), kind: meta?.kind === 'auto_dispatch' ? 'auto_dispatch' : 'notice', ...(ids?.length ? { memberIds: ids.map(String) } : {}) })
   void runPromptCore(sessionId, { message: text, source: 'notice' }).then(() => {
     /* ★1032-TM（P100）：**送达即清"报告排队"标记**。
        蓝徽标（`member-badge-queued`）原来只在 `drainBgNotices` 里清，而 P92 之后空闲到达走的是
@@ -13684,9 +13950,10 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
       + `· 待派发的草稿 ${drafts.length} 条：${list}\n`
       + `· 没有任何成员在执行，主队列空闲\n`
       + `请你用 team_v2_status 看成员与负载，然后**按职责匹配、按空闲人数成批**用 team_v2_start 把这些草稿派出去（同一批可以有多个成员同时开干）。\n`
+      + `如果某条草稿没有可执行判据（team_v2_start 会如实拒绝并点名），就用 **team_v2_revise** 给它补 verify（改代码填 command、改界面填 ui、写文档填 files），再开工 —— 这一轮你有权补判据。\n`
       + `如果你判断这批活现在不该动（需求不清楚、要等用户拍板、或跟前一批冲突），就说明原因并结束这一轮，不要硬派。\n`
       + `注意：这是系统自动唤醒，不是用户的新指令；不要声称用户刚说了什么。`,
-      { kind: 'auto-dispatch' } as any)
+      { kind: 'auto_dispatch' } as any)
   }
   /** Not a delay-based guess: it only lets the caller finish its own bookkeeping first. */
   function scheduleDeliver() {
@@ -13893,6 +14160,9 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
    *    卡上的意见必须与账本 review_execution 的最后一行是同一个事实，前端只渲染。
    *  成员名/预设来自 `memberBadgeOf`（团队表的唯一事实源），不在这里另取名。 */
   function stageReturnReportOf(view: any): TeamReturnReport {
+    /* ★1150（老板："把本轮结算放到回归卡那一行里"）：一次读全账本的可归属用量，
+       按 requestId 分给每一行 —— 不逐行查库、也不在前端估算。 */
+    const attributable = (() => { try { return ledger.attributableUsage() } catch { return null } })()
     const members = (Array.isArray(view?.items) ? view.items : []).map((item: any) => {
       const badge = memberBadgeOf(parent, String(item?.memberId || ''))
       const phase = String(item?.phase || '') as any
@@ -13901,9 +14171,17 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
       /* ★1129：两类失败各有自己的原因（judge 判据非法 / env 供应商不可用）——
          它们都不再自动重试，卡上必须说清，否则用户会以为还会重来。
          blocked 走阶段映射，success 没有原因。 */
+      /* ★1142（老板："汇报时主 agent 也知道原因"）：**失败原因原文优先**。
+         之前只按 failureClass 给固定文案（"交付不合格"这种），用户看不出到底卡在哪 ——
+         实测 #5 三次都是同一个文件不存在，卡上却只有笼统的类别说明。
+         现在账本给了 `failureReason`（attempt.evidence 原文）就直接用它，类别文案退为"没有原文时"的说明。 */
       const reason = result === 'blocked'
         ? stageBlockedReason(phase)
-        : (result === 'fail' ? stageFailReason(item?.failureClass) ?? undefined : undefined)
+        : (result === 'fail'
+          ? (item?.failureReason
+            ? String(item.failureReason).slice(0, 300)
+            : (stageFailReason(item?.failureClass) ?? undefined))
+          : undefined)
       return {
         id: badge.id,
         name: badge.name,
@@ -13916,6 +14194,13 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
            "跑坏一轮"，与"env 不消耗成员轮次"自相矛盾。 */
         attempts: ledger.attemptRounds(Number(item?.requestId)),
         stopped,
+        /* ★1150（老板："这一块加上本轮结算"）：这一单的真实执行用量（账本 attempt_usage 按 request 归属）。
+           `spend` 只报后端记过的数（一次执行一条账）；没有回执 ⇒ 只给 calls，不给编出来的 token。 */
+        ...(() => {
+          const u = attributable?.byRequest?.[String(Number(item?.requestId))]
+          if (!u) return {}
+          return { spend: { calls: u.calls, withReceipt: u.withReceipt, total: u.input + u.output, input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite } }
+        })(),
         /* ★1130：`submitted` = 提交了但还没人判（老板要的"需用户审核"那一档）。 */
         ...(phase === 'submitted' ? { pendingReview: true } : {}),
         ...(reason ? { reason } : {}),
@@ -14135,7 +14420,7 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
         const workDir = String(parent.workDir || '').trim()
         if (workDir) roots.add(workDir)
         let dropped = 0
-        for (const root of roots) dropped += (await sweepAttemptWorktreesAsync(root, keep)).length
+        for (const root of roots) dropped += (await sweepAttemptWorktrees(root, keep)).length
         if (dropped) sessionLog(parentId, 'warn', 'lifecycle', `[团队V2] 启动清理：删除 ${dropped} 个孤儿工作树（待核的单保留现场）`)
       } catch (error) {
         sessionLog(parentId, 'warn', 'lifecycle', `[团队V2] 启动清理孤儿工作树失败（不影响开工）：${String((error as Error)?.message || error).slice(0, 200)}`)
@@ -14483,7 +14768,16 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
     /* ★1128（delivery 类，老板拍板：保持现有 3 次自动打回）：轮次只数**成员该负责的尝试**
        （`attemptRounds` 已排除 env 失败）—— 供应商 429 不该算他跑坏一轮。 */
     const rounds = ledger.attemptRounds(input.request.id)
-    if (rounds < 3) {
+    /* ★1141（老板："条件不足这种明知一轮就失败、下一轮派了也不会好的，能不能直接判结束"）：
+       **同因即止** —— 上一次打回的原因与这次**完全相同**，说明外部条件一点没变
+       （实测 #5 三次都是 `docs/shots/3366.png：文件不存在`，成员根本没能力产出那张图）。
+       这种情况下第三次重试是白烧一轮，直接按驳回结束，把真实原因一次性交给人/AI 处理。
+       判据是"原因文本一致"，不是关键词匹配：不猜哪些错误属于环境问题，只看**条件有没有变**。 */
+    const priorRejects = ledger.attemptsOf(input.request.id)
+      .filter(a => a.phase === 'rejected' && a.failureClass === 'delivery' && a.id !== input.attempt.id)
+    const stripPrefix = (s: string) => String(s || '').replace(/^自动打回（第 \d+ 次尝试未过）：/, '').trim()
+    const sameReasonAsLast = priorRejects.length > 0 && stripPrefix(priorRejects[priorRejects.length - 1].evidence) === String(outcome.reason || '').trim()
+    if (rounds < 3 && !sameReasonAsLast) {
       /* ★1128：打回 + 重派是**一个原子事实**（`rework`）。原来两步分开写，会让账本在中间处于
          "这一批全部 stopped" ⇒ 每次打回都结算 + 投递一张回归卡（实测 3 连打 = 3 张卡、主 agent 被叫 3 遍）。 */
       ledger.rework(input.request.id, input.attempt.id, input.artifact, `自动打回（第 ${rounds} 次尝试未过）：` + outcome.reason, input.attempt.memberId, 'delivery')
@@ -14493,8 +14787,11 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
          累计结果由整批终结时那一次回归汇报统一交代（全部完成 / 全部失败或超上限时才唤醒）。 */
       scheduleDrain('auto-verify-rework')
     } else {
-      ledger.verify(input.request.id, input.attempt.id, input.artifact, false, `自动验收三次未过，判驳回：` + outcome.reason, 'delivery')
-      sessionLog(parentId, 'error', 'lifecycle', `[团队V2] #${input.request.id} 三次自动验收未过，判驳回：${outcome.reason}`)
+      const why = sameReasonAsLast
+        ? `同因即止（与上一次失败原因完全相同，重试不会改变结果）：` + outcome.reason
+        : `自动验收三次未过，判驳回：` + outcome.reason
+      ledger.verify(input.request.id, input.attempt.id, input.artifact, false, why, 'delivery')
+      sessionLog(parentId, 'error', 'lifecycle', `[团队V2] #${input.request.id} ${sameReasonAsLast ? '同因即止，判驳回' : '三次自动验收未过，判驳回'}：${outcome.reason}`)
       scheduleDrain('auto-verify-rejected')
     }
   }
@@ -14583,19 +14880,24 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
         const heldPids = ledger.attemptPids(attemptId)
         /* ★三种结果分开判（独立验收点名）：'' = 确实查无此进程 ⇒ 退出；null = 查询失败 ⇒ **不放行**；
            同 pid 但指纹不同 = 原进程已退、pid 被复用 ⇒ 也算退出。判定本体在 teamV2FenceProbe（唯一实现，可单测）。 */
-        const probed = heldPids.map(p => {
-          const verdict = judgeFenceProbe(procStartStamp(p.pid), p.startStamp, sameStamp) as ProbeVerdict
+        /* ★1133（老板："成员交完之后完全不会遇到堵塞"）：这里原来**逐个 pid 同步探活**
+           （`procStartStamp` / `procCmdlineOf` 都是 spawnSync 起 PowerShell，单次 0.3~10 秒），
+           而且整段在 `for(;;)` 等待循环里 —— 几个残留就能把事件循环按住十几秒：
+           期间需求单 RPC 超时、成员回归帧发不出去（正是"点重试才好"的那类现场）。
+           判定逻辑一个字没改，只是查询换成异步版并**并发**跑（每条 10s 硬超时仍在，不会无限等）。 */
+        const probed = await Promise.all(heldPids.map(async p => {
+          const verdict = judgeFenceProbe(await procStartStampAsync(p.pid), p.startStamp, sameStamp) as ProbeVerdict
           /* ★1129i（真机 #29：残留进程没有启动指纹 ⇒ 既杀不掉、也不能判"pid 复用"，只能干等到超时）：
              没有指纹时用**命令行**判身份 —— 一致＝就是它（真残留，下面会被自动终止）；
              不一致＝原进程已退、pid 被别人复用（可以放行）；查不到＝证不出，继续挡住。 */
           if (verdict === 'alive' && !p.startStamp && p.cmdline) {
-            const probe = procCmdlineOf(p.pid)
+            const probe = await procCmdlineOfAsync(p.pid)
             if (probe.state === 'absent') return { ...p, verdict: 'exited' as ProbeVerdict }
             if (probe.state === 'unknown') return { ...p, verdict: 'unknown' as ProbeVerdict }
             if (!sameCmdline(probe.cmdline, p.cmdline)) return { ...p, verdict: 'exited' as ProbeVerdict }
           }
           return { ...p, verdict }
-        })
+        }))
         const stillAlive = probed.filter(p => !isFenceCleared(p.verdict))
         /* ★1124：pid 还没落库的**启动意图**（崩溃窗口里起过进程）= 副作用状态未知 ⇒ 不放行。
            这一条正是堵住"没记上 pid 就等于没有残留"那个盲区的地方。 */
@@ -14635,10 +14937,10 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
             ...stillAlive.map(p => p.verdict === 'unknown' ? `进程状态未知(pid ${p.pid}，探活查询失败)` : `已登记进程(pid ${p.pid})`),
             ...unboundIntents.map(i => `未确认的工具启动意图(${i.tool}，pid 未知)`),
           ]
-          const pids = [
-            ...liveProcs.map(p => ({ pid: p.pid, startStamp: procStartStamp(p.pid) })),
-            ...stillAlive.map(p => ({ pid: p.pid, startStamp: p.startStamp })),
-          ]
+          const pids = await Promise.all([
+            ...liveProcs.map(async p => ({ pid: p.pid, startStamp: await procStartStampAsync(p.pid) })),
+            ...stillAlive.map(async p => ({ pid: p.pid, startStamp: p.startStamp })),
+          ])
           return { ok: false, reason: parts.join('、') + ' 仍未交还工作区' + (autoStopFailed.length ? `（已尝试自动终止但失败：${autoStopFailed.join('、')}）` : ''), pids }
         }
         await new Promise(resolve => setTimeout(resolve, 100))
@@ -14691,7 +14993,7 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
       /* ★1128：**建树前就落账** —— `git worktree add` 与"清孤儿"可能交错，先记下"这个目录属于这一单"，
          清扫才不会把正在建的树当孤儿删掉（实测 attempt 10 就这样丢过）。路径是确定的，不必等 realpath。 */
       ledger.noteWorkspace(attempt.id, attemptWs)
-      const init = createAttemptWorktree({ root: dir, dir: attemptWs })
+      const init = await createAttemptWorktree({ root: dir, dir: attemptWs })
       if (init.kind === 'failed') {
         /* 建不出来就不开工：这一单还没产生任何副作用，重派即可（不是 interrupted）。 */
         return { kind: 'failed', evidence: `独立工作树创建失败，未开工：${init.reason}` }
@@ -14737,7 +15039,16 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
         '· 所有文件路径一律用**相对当前目录的相对路径**（如 docs/x.md、backend/y.ts）。',
         '· 不要写项目根的绝对路径（' + dir + '…）：那会绕过隔离 —— 改动不经过交付审查，并发时还会和别的成员互相覆盖。',
       ].join('\n')
-      const p = { message: ['团队任务 #' + request.id, request.title, '用户原话：' + request.quote, '验收：' + request.acceptance, locationBrief].join('\n') }
+      /* ★1142（老板拍板）：派单时就把"做不了怎么办"说清楚 —— 不给这句话，成员只会硬交一个空结果，
+         后端就只能按"交付不合格"打回三次（实测 #5 连打三次同一个原因）。
+         工具本身挂在这个成员会话上（`team_v2_blocked`），这里只负责让它知道该用它。 */
+      const blockBrief = [
+        '',
+        '【做不了怎么办】如果你确认这一单做不了（缺前置素材 / 环境不可用 / 能力或工具不够），',
+        '**不要硬交一个空结果**：调用 `team_v2_blocked`（kind + reason + 可选 evidence）当场声明，',
+        '后端会直接判这一单失败并把理由如实上报给用户，不会再让你重试。能自己修的问题（写错文件、测试没过）请先修。',
+      ].join('\n')
+      const p = { message: ['团队任务 #' + request.id, request.title, '用户原话：' + request.quote, '验收：' + request.acceptance, locationBrief, blockBrief].join('\n') }
       setMemberPromptInput(child.id, p, { turnId: turn.id, kind: 'dispatch' })
       teamV2Turns.set(p, turn)
       /* 阶段4：执行前快照，执行后取差 = 这一轮成员执行的可归属用量（另计，不并入公共总量）。 */
@@ -14746,20 +15057,34 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
       {
         const prevWd = child.workDir
         child.workDir = workspace
-        try { reply = await runPromptCore(child.id, p) } finally { child.workDir = prevWd }
+        try {
+          /* ② 排队期到达的补充（attempt 还是 queued 时用户就补了话）：**开工前**插进 pi 的插话队列 ——
+             loop 起手就会取走（`agent-loop.js:85`），成员第一眼看到的是「任务单 + 补充」。
+             与轮内插话同一条通道，不另开一轮。
+             agent 必须在这里就建好：工具 cwd 绑的是 `child.workDir`，晚建会把 cwd 绑到旧目录。 */
+          const queuedNotes = ledger.pendingNotes(request.id, attempt.id)
+          if (queuedNotes.length) {
+            const liveAgent: any = getOrCreateAgent(child.id)
+            for (const note of queuedNotes) liveAgent.steer(teamNoteMessage(note))
+            sessionLog(parentId, 'info', 'lifecycle', `[团队V2] #${request.id} 开工前投递 ${queuedNotes.length} 条补充（note #${queuedNotes.map(n => n.id).join('、')}）—— 与本轮同一上下文`)
+          }
+          reply = await runPromptCore(child.id, p)
+        } finally { child.workDir = prevWd }
       }
-      /* 阶段2·普通补充：主轮跑完后，把这一单收件箱里的补充按到达顺序继续交给**同一个 attempt**
-         （不改 acceptance/revision，只补上下文）。**投递成功才 consume**：失败就保留未消费并留日志。
-         补充轮有**自己的 turnId**，最终交付绑到"真正产出报告的那一轮"，不用首轮报告假提交。 */
+      if (reply.queued || !turn.result) throw new Error('V2 member did not settle its exact turn')
+      const messages = turn.result.messages
+      /* 送达凭据（唯一）：这一轮**自己的** agent_end 转录里带 `v2note-<id>` 的注入消息
+         = 那条补充真的进了模型上下文（pi 只在把插话塞进上下文时才 push，见 agent-loop.js:116-121）。
+         `steer()` 没抛错**不算**送达 —— 认凭据，不认动作。 */
+      const deliveredNoteIds: number[] = teamNoteIdsIn(messages)
       let finalTurnId = turn.id
       let finalReport = ''
       let noteFailure = ''
-      /* ★已投递但**还没消费**的补充：投递成功只记 id，消费推迟到"报告提交成功之后"
-         （scheduler 的 `ledger.submit` 之后才 `consumeNotes`）。顺序反过来会制造
-         "收件被消费、报告没落盘"的静默丢失窗口。 */
-      const deliveredNoteIds: number[] = []
+      /* 轮后补投：**只**处理"到达时成员已经没有活体轮次"的那几十毫秒尾巴（成员跑完了、账本还没结算，
+         此时既没有轮内插话的落点，也还没到下一次开工）。主路径（轮内插话）走完就不会进这个循环 ——
+         已经凭转录确认送达的 note 在这里被过滤掉，不会被投第二遍。 */
       for (let round = 0; round < 5; round++) {
-        const notes = ledger.pendingNotes(request.id, attempt.id)
+        const notes = ledger.pendingNotes(request.id, attempt.id).filter(note => !deliveredNoteIds.includes(note.id))
         if (!notes.length) break
         const followUpId = crypto.randomUUID()
         const followUp = { message: ['团队任务 #' + request.id, '用户补充（不改验收，请据此继续）：', ...notes.map(note => '- ' + note.text)].join('\n') }
@@ -14795,8 +15120,6 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
       /* 只算"还没投递过"的补充（已投递的这几条由提交成功后统一消费）。 */
       const leftNotes = ledger.pendingNotes(request.id, attempt.id).filter(note => !deliveredNoteIds.includes(note.id))
       if (leftNotes.length) console.warn(`[团队V2] 需求 #${request.id} 仍有 ${leftNotes.length} 条补充未处理：${noteFailure || '超过单次投递批次上限'}`)
-      if (reply.queued || !turn.result) throw new Error('V2 member did not settle its exact turn')
-      const messages = turn.result.messages
       /* 阶段4：成员执行这一轮的真实用量按 requestId/revision/attemptId 记一份**可归属**账
          （另计，不并入团队公共总量；缺回执也落行并标不完整）。
          取执行前后成员会话 usageTotals 的差值 —— 每个成员会话独立计数，不跨成员串。 */
@@ -14919,7 +15242,7 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
       let deliverySharedSkipped: string[] = []
       if (workspace !== realRoot) {
         if (isWorktree) {
-          const delivered = deliverWorktree({ dir: workspace, root: realRoot })
+          const delivered = await deliverWorktree({ dir: workspace, root: realRoot })
           if (!delivered.ok) {
             /* 交付失败 ⇒ **保留 worktree**：成员的改动在现场，人能看到/手工取；这一单判失败，不假装成功。 */
             return { kind: 'failed', evidence: `${delivered.reason}；改动仍保留在 ${workspace}（确认后可删）`, failure: { class: 'delivery', kind: 'apply-conflict' } }
@@ -14946,12 +15269,17 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
       /* ★1128k：交付清单落账本（验收卡"产物"区的唯一来源）。
          记不进账本**不能让交付失败** —— 产物已经写进项目根，判失败只会让人重做并覆盖它；
          但必须如实留痕（验收卡届时显示不出产物清单，用户能看到这条 error）。 */
-      /* ★1129e（老板："交付清单要以交付的内容为主"）：工作树为空但项目根确实变了（成员用 shell 直接写/
-         绕过隔离）⇒ 用围栏差集当交付清单 —— 用户看到的是"这单到底动了哪些文件"，与它从哪条路写的无关。
-         差集已扣掉别的单合法交付的文件；剩下仍可能是用户/主 agent 改的，所以日志如实写明来源不可归属。 */
+      /* ★1134（老板拍板："现在能正常回归这个产物都不显示也行，除非是主 agent 自己造的产物，
+         成员造的产物直接从需求单详情里看就行了"）：
+         **删掉"工作树为空时用项目根差集补交付清单"这条**（★1129e 加的）。
+         实证（老板截图）：某一单的汇报里出现了 100 个"产物"，其中 `probe20_*.cjs`、`ports_installed.ps1`
+         这些是**主 agent 自己**在项目根跑脚本生成的 —— 差集分不清"谁写的"，把它当产物的代价是
+         让用户以为这些都是成员交的（比不显示更误导）。
+         现在的口径：交付清单 = **成员在工作树里真实交付的文件**（deliverWorktree / mergeAttemptWorkspace
+         的返回值）；差集仍然算、仍然进围栏告警（越界写入照样能查），只是**不再冒充产物**。
+         工作树为空 ⇒ 产物为空，如实如此。 */
       if (!deliveryFiles.length && rootBreach.length) {
-        deliveryFiles = rootBreach.filter(c => c.status !== 'deleted').map(c => c.path)
-        sessionLog(parentId, 'info', 'lifecycle', `[团队V2] #${request.id} 工作树为空，按**项目根实际变化**记交付清单（${deliveryFiles.length} 个，来源可能是成员绕过工作树写的，也可能含用户/主 agent 的改动）：${deliveryFiles.slice(0, 10).join(', ')}${deliveryFiles.length > 10 ? ' …' : ''}`)
+        sessionLog(parentId, 'info', 'lifecycle', `[团队V2] #${request.id} 成员没有在工作树里交付任何文件；项目根同期有 ${rootBreach.length} 个变化（记在围栏告警里，不计入产物）：${rootBreach.slice(0, 10).map(c => c.path).join(', ')}${rootBreach.length > 10 ? ' …' : ''}`)
       }
       try { ledger.noteDelivery(attempt.id, deliveryFiles) } catch (error) {
         sessionLog(parentId, 'error', 'lifecycle', `[团队V2] #${request.id} 交付清单落账本失败（产物已在项目根，验收卡届时显示不出清单）：${String((error as Error)?.message || error).slice(0, 200)}`)
@@ -14959,8 +15287,23 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
       /* 交付成功 ⇒ 这一单的 worktree 使命结束（产物已经在项目根）。清掉，不留一堆副本。
          ⚠️ 例外：成员改过共享档案（已拦下不回写）⇒ **保留工作树**，那份改动是现场证据，删了就查不到了。 */
       if (isWorktree && !deliverySharedSkipped.length) {
-        try { removeAttemptWorktree({ root: realRoot, dir: workspace }) }
+        try { await removeAttemptWorktree({ root: realRoot, dir: workspace }) }
         catch (error) { sessionLog(parentId, 'warn', 'lifecycle', `[团队V2] #${request.id} 工作树清理失败（不影响已交付的产物）：${String((error as Error)?.message || error).slice(0, 200)}`) }
+      }
+      /* ★1142（老板拍板："条件不足这种明知做不了，直接判失败并让主 agent 知道原因"）：
+         成员这一轮如果用 `team_v2_blocked` 声明了做不了，这里**直接判失败**，不再走"交一个空结果 →
+         判据不过 → 打回三次"那条路。evidence 原样带上它给的理由与证据，
+         阶段简报 / 回归卡 / 需求单详情都读这一份事实（不需要另开一条通知链）。 */
+      const blocked = takeMemberBlocked(attempt.id)
+      if (blocked) {
+        sessionLog(parentId, 'warn', 'lifecycle', `[团队V2] #${request.id} 成员声明做不了（${blocked.kind}）：${blocked.reason}`)
+        return {
+          kind: 'failed',
+          evidence: `成员声明这一单做不了（${blocked.kind}）：${blocked.reason}`,
+          /* env 类仍走供应商侧处置（换人一次 / 停）；其余按 delivery 落账，但因为是**终态失败**而不是
+             "打回"，不会再重试 —— 这正是老板要的"明知做不了就别烧三轮"。 */
+          failure: { class: blocked.kind === 'env' ? 'env' : 'delivery', kind: 'member-blocked' },
+        }
       }
       return { kind: 'submitted', artifact: memberReportArtifact(child.id, reportTurnId, report), report, consumeNoteIds: deliveredNoteIds }
     },
@@ -15219,7 +15562,7 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
             if (wd) roots.add(wd)
             /* ★1130：清扫改**异步**（每步 await 异步 git）—— 原来同步跑 git，调度收尾时把主线程
                冻几秒，正好是"成员交回 → 界面刷新"最需要响应的时候。 */
-            for (const root of roots) await sweepAttemptWorktreesAsync(root, keep)
+            for (const root of roots) await sweepAttemptWorktrees(root, keep)
           } catch (error) {
             console.warn('[team-v2] 清理孤儿工作树失败:', String((error as Error)?.message || error))
           }
@@ -15491,9 +15834,9 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
     flushQueuedNotices,
     deliverStageReports,
     scheduleDeliver,
-    stageReport(afterId?: number) {
+    async stageReport(afterId?: number) {
       const pending = recoveryPendingNow()
-      return { ...ledger.stageReport(afterId), recoveryPending: pending, startBlocked: startBlockedReason(), lastDrain, ...(pending ? { recoverySandbox: this.pendingRecoverySandbox() } : {}), fenceCleared: ledger.fenceReleases().length }
+      return { ...ledger.stageReport(afterId), recoveryPending: pending, startBlocked: startBlockedReason(), lastDrain, ...(pending ? { recoverySandbox: await this.pendingRecoverySandbox() } : {}), fenceCleared: ledger.fenceReleases().length }
     },
     async requestReview(userMessageId: string, input: { requestId?: number; mode: 'file' | 'report' }) {
       if (!readUserMessage(userMessageId)) throw new Error('V2 review requires an active user message')
@@ -15522,8 +15865,9 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
       return resolveReport(requestId, attemptId, artifact).target
     },
     get recoveryPending() { return recoveryPendingNow() },
-    /** ★1124：待核中断单的沙箱文件清单（默认不合并，用户看清单再勾）。 */
-    pendingRecoverySandbox() {
+    /** ★1133：改成 async —— 它内部要读工作树的改动清单（`worktreeChangedFiles` 已异步化，
+        同步 git 调用会把事件循环按住几百毫秒）。只在"有中断待核单"时才走，罕见路径。 */
+    async pendingRecoverySandbox() {
       const out: Array<{ attemptId: number; files: Array<{ path: string; abs: string; size: number; inParent: boolean; parentSize?: number }> }> = []
       for (const aid of ledger.pendingRecoveryAttempts()) {
         /* 每单按自己的项目根对比（同一批单共享一个根；老账本回落到会话工作目录）。 */
@@ -15537,7 +15881,7 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
         /* ★1128：worktree 里是**完整项目**（实测两千多个文件）—— 给用户看的必须是「成员改了什么」，
            不是把整个代码库列一遍（200 条上限会被项目文件占满，等于没有信息）。 */
         if (fs.existsSync(path.join(realWs, '.git'))) {
-          const changed = worktreeChangedFiles(realWs)
+          const changed = await worktreeChangedFiles(realWs)
           const files = changed.slice(0, 200).map(rel => {
             let size = 0
             try { size = fs.statSync(path.join(realWs, rel)).size } catch { size = 0 }
@@ -15577,7 +15921,7 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
       }
       return out
     },
-    confirmRecovery(attemptIds: number[], reviewer?: string, evidence?: string, picks?: string[]) {
+    async confirmRecovery(attemptIds: number[], reviewer?: string, evidence?: string, picks?: string[]) {
       /* ★1123：改成"点一下就重试"——不带证据也能确认（默认记为"用户一键重试"）。
          仍然**先按 OS 事实复核**：进程还活着/查不出来的，照旧挂围栏、不放行（这条不能松，
          否则新单会和残留进程抢同一个工作区）。 */
@@ -15590,8 +15934,11 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
       const failed: string[] = []
       for (const id of attemptIds) {
         try {
-          const alive = ledger.attemptPids(Number(id))
-            .filter(p => !isFenceCleared(judgeFenceProbe(procStartStamp(p.pid), p.startStamp, sameStamp)))
+          /* ★1133：探活改异步 + 并发（原来是每个 pid 一次 spawnSync PowerShell，0.3~10 秒）。
+             判据不变：不是"确认已清"的，照旧挂围栏挡住。 */
+          const held = ledger.attemptPids(Number(id))
+          const verdicts = await Promise.all(held.map(async p => ({ p, cleared: isFenceCleared(judgeFenceProbe(await procStartStampAsync(p.pid), p.startStamp, sameStamp)) })))
+          const alive = verdicts.filter(v => !v.cleared).map(v => v.p)
           /* ★1124：还没拿到 pid 的启动意图 = 崩溃窗口里起过进程、pid 没进账本 ⇒ 副作用未知，
              和"pid 探活 unknown"同一条口径：不放行。人工确认不能把它当成"没有残留"。 */
           const unbound = ledger.unboundProcIntents(Number(id))
@@ -15765,7 +16112,15 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
       if (!team || !readUserMessage(authorizationMessageId)) throw new Error('V2 dispatch requires an active user message and live team')
       /* ★1128：派单时确定的**项目目录**必须在这一步就是可用的目录 —— 不接受"先收单、开工时再发现路径不存在"，
          那样会把一批单全变成失败。没传 = 沿用会话工作目录（既有语义）。 */
-      const rootDir = String(rootDirArg || '').trim()
+      let rootDir = String(rootDirArg || '').trim()
+      /* ★1147（真机实测抓到的坑，会话 290383e4 四单全挂）：上面那句注释和工具 schema 都承诺
+         "不填 = 本会话工作目录"，但**实现里没有这一层** —— 空值原样落库成 NULL，
+         开工时 `rootOf(id)` 读到空 ⇒ `工作区不可用（空），拒绝开工`，四单在开工前全判失败。
+         实证：#1~#4 分别是 `工作区不可用（空），拒绝开工`，而同一批上一个会话（显式传了 rootDir）正常。
+         现在按承诺补上：没传就用会话工作目录（这是派单当时**唯一可证的根**，不是猜）。
+         会话也没有工作目录 ⇒ 直接拒收（比派出四单再失败诚实）。 */
+      if (!rootDir) rootDir = String(parent.workDir || '').trim()
+      if (!rootDir) throw new Error('派单缺少项目目录，且本会话没有工作目录 —— 请在「项目目录」里指定一个绝对路径')
       if (rootDir) {
         let dirOk = false
         try { dirOk = fs.statSync(rootDir).isDirectory() } catch { dirOk = false }
@@ -15821,26 +16176,40 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
     /** 阶段1·追加/改验收：必须带**真实用户消息 id + 逐字来源**，版本 +1，来源记入 request_revision。
      *  ★1128k：**没开工（草稿 / 排队中）可以直接改** —— 账本一个事务完成"撤回旧排队 + 改版 + 按原成员重派"；
      *  已经开工（running / submitted / interrupted）仍要求先结算当前尝试再改（底层安全边界不变）。 */
-    reviseRequest(input: { requestId: number; acceptance: string; messageId: string; quote: string }) {
-      const source = readUserMessage(input.messageId)
-      if (typeof source !== 'string') throw new Error('V2 revise requires a real user message')
-      if (typeof input.quote !== 'string' || !input.quote.trim() || !source.includes(input.quote)) {
-        throw new Error('V2 revise requires a verbatim quote from that user message')
-      }
+    reviseRequest(input: { requestId: number; acceptance?: string; messageId: string; quote?: string; verify?: unknown }) {
       const candidate = ledger.reviewCandidate(input.requestId)
+      /* ★1133（老板实测：自动唤醒轮想补判据，工具却只认"前台用户轮 + 逐字引用"）：自动唤醒不是用户说话，
+         但它有**真实的授权来源** —— 这条单自己当初的收单消息与原话（账本事实）。
+         口径：只有 `auto:idle:` 这种唤醒凭据走这条路，其余仍然必须真实用户消息 + 逐字引用。 */
+      const autoWake = typeof input.messageId === 'string' && input.messageId.startsWith('auto:idle:')
+      const src = autoWake
+        ? { messageId: input.messageId, quote: candidate.request.quote }
+        : (() => {
+            const source = readUserMessage(input.messageId)
+            if (typeof source !== 'string') throw new Error('V2 revise requires a real user message')
+            if (typeof input.quote !== 'string' || !input.quote.trim() || !source.includes(input.quote)) {
+              throw new Error('V2 revise requires a verbatim quote from that user message')
+            }
+            return { messageId: input.messageId, quote: input.quote }
+          })()
+      /* 补判据不必重写验收文本：没给就沿用当前版本（判据与验收文本同属"这一版的要求"）。 */
+      const acceptance = typeof input.acceptance === 'string' && input.acceptance.trim() ? input.acceptance : candidate.request.acceptance
       /* ★1128k（交接单 ④）：**没开工（草稿 / 排队中）⇒ 撤回+改版+重派一个事务**，
          用户不用先结算；开工之后仍走老路（要求先结算当前尝试）。判据是账本相位，不是猜测。 */
       const phase = candidate.attempt?.phase
       if (!phase || phase === 'queued') {
-        const result = ledger.reviseBeforeStart(input.requestId, input.acceptance, { messageId: input.messageId, quote: input.quote })
+        const result = ledger.reviseBeforeStart(input.requestId, acceptance, src, input.verify)
         publishMemberActivity(parentId, { teamWorkChanged: true })
         if (!result.replayed && result.attempt) scheduleDrain('revise')
         return { request: result.request, revision: result.request.revision, attempt: result.attempt, replayed: result.replayed }
       }
+      /* 已经开工的单不能改判据：判据是这一版验收的依据，中途换掉等于换了一把尺子。
+         如实拒绝并给出出路（结算后重派）。 */
+      if (input.verify) throw new Error(`#${input.requestId} 已经开工（${phase}），不能改判据：先结算这一单，或用 team_v2_rework 重派时带上新判据`)
       const current = candidate
       const before = current.request.revision
-      const updated = ledger.reviseAcceptance(input.requestId, current.request.revision, input.acceptance, {
-        messageId: input.messageId, quote: input.quote,
+      const updated = ledger.reviseAcceptance(input.requestId, current.request.revision, acceptance, {
+        messageId: src.messageId, quote: src.quote,
       })
       /* 改版是权威状态变化：推送一次，让所有打开同一会话的窗口自行刷新（不靠前端互相广播）。 */
       publishMemberActivity(parentId, { teamWorkChanged: true })
@@ -15892,7 +16261,23 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
       if (typeof input.quote !== 'string' || !input.quote.trim() || !source.includes(input.quote)) {
         throw new Error('V2 note requires a verbatim quote from that user message')
       }
-      return ledger.addNote(input)
+      const result = ledger.addNote(input)
+      /* ① 到达即投递：成员正在跑这一单 ⇒ 立刻插进**当前这一轮**（工具间隙就送达，不等它回完一段）。
+         成员还没开工 ⇒ 这里什么都不用做（`execute()` 会在 prompt 之前把它插进队列）；
+         成员刚好在收尾 ⇒ 也不用这里管（`makeShouldStopAfterTurn` 会拦住收尾，让 pi 再取一次队列）。 */
+      if (!result.replayed) {
+        const attempt = ledger.attemptById(result.attemptId)
+        const child = attempt ? findMemberSession(parentId, attempt.memberId) : null
+        const sent = child ? steerTeamNotes(child.id, result.attemptId, [{ id: result.id, text: String(input.text) }]) : []
+        sessionLog(parentId, 'info', 'lifecycle', sent.length
+          ? `[团队V2] #${input.requestId} 用户补充 note #${result.id} 已插话进成员正在跑的这一轮（attempt #${result.attemptId}）—— 不等回复完`
+          : `[团队V2] #${input.requestId} 用户补充 note #${result.id} 已入收件箱（attempt #${result.attemptId}）：成员此刻没有活体轮次，随下一次可投递时机送达`)
+      }
+      return result
+    },
+    /** 这一单还没被消费的补充（按到达顺序）。收尾闸门 / 开工前投递都读这一处，不另存一份镜像。 */
+    pendingNotes(requestId: number, attemptId: number) {
+      return ledger.pendingNotes(requestId, attemptId)
     },
   }
   /* ★1129：闭包内要能拿到 host 自己（自动收尾读沙箱清单用同一份实现，不另写一套）。
@@ -15922,6 +16307,50 @@ function abortMemberAgentNow(childId: string): boolean {
   if (!sessionAgentBusy(childId)) return false
   agent.abort()
   return true
+}
+
+/* ══ 团队 V2 · 用户补充（note）的**轮内投递** ══════════════════════════════════════════════════
+ * 语义（老板 1130 拍板）：用户补充 = **给正在干活的成员插话**，与主 agent 的 `session.steer` 是
+ *   同一个动作、同一条通道 —— pi 原生插话队列 `agent.steer()`，注入点 = 当前轮「工具批次跑完、
+ *   下次 LLM 调用前」（pi-agent-core `agent-loop.js:186`，准备阶段另有一次 `:110-112`）。
+ *   不打断当前轮、不开新轮、不需要等成员把一段回复写完。
+ *
+ * 消息形状 / 送达凭据的判定都在 `teamV2Notes.ts`（那里能直接被夹具验证，不靠读代码相信）；
+ * 这里只负责**时机与准入**——三个时机，同一个原语，没有第二条投递通道：
+ *   ① 到达时成员正在跑          → `noteRequest` 里立刻 steer（本轮工具间隙就送达）
+ *   ② 到达时成员还没开工(queued) → `execute()` 在 prompt **之前** steer（pi 在 loop 起手取走 `:85`）
+ *   ③ 到达时成员刚好要收尾       → `makeShouldStopAfterTurn` 里**先不收尾**，pi 紧接着 `:186` 取走
+ * 只剩「成员这一轮已经结束、账本还没结算」那几十毫秒的尾巴由收尾补投（见 `execute()` 里的注释）。
+ */
+
+/** 把补充插进成员**正在跑**的那一轮。判据全部是后端事实，不猜：
+ *   · 这一单就是该成员会话当前绑定的 attempt（`teamAttemptOf` = 开工边沿写下的身份）；
+ *   · agent 有活体 run（`agent.signal` 只在 run 期间存在）—— 否则插话队列没人轮询，插了等于扔。
+ *  返回真的插进去的 note id（顺序 = 到达顺序；pi 的队列是 FIFO，一条一轮地取，顺序不会乱）。 */
+function steerTeamNotes(childSessionId: string, attemptId: number, notes: TeamNote[]): number[] {
+  if (!notes.length) return []
+  if (teamAttemptOf(childSessionId)?.attemptId !== attemptId) return []
+  const agent: any = agents.get(childSessionId)
+  if (!agent?.signal) return []
+  return enqueueTeamNotes(agent, notes)
+}
+
+/** 成员会话 → 它这一单的账本宿主（身份从 `teamAttemptOf` 读，不按成员 ID 反推）。 */
+function teamHostOfMember(childSessionId: string) {
+  const bound = teamAttemptOf(childSessionId)
+  if (!bound) return undefined
+  const parent = sessions.get(bound.hostSessionId)
+  const host = parent ? teamV2Hosts.get(parent) : undefined
+  return host ? { host, bound } : undefined
+}
+
+/** ③ 收尾闸门用：这一单还有**没进过本轮上下文**的补充吗？有 ⇒ 调用方不许收尾（让 pi 再轮询一次队列）。
+ *  这里**不 steer**（投递已经在到达时/开工前做过了）—— 只判断"要不要再给这一轮一次机会"，
+ *  避免同一个 note 被插两遍。 */
+function hasUndeliveredTeamNotes(childSessionId: string, newMessages: unknown): boolean {
+  const scope = teamHostOfMember(childSessionId)
+  if (!scope) return false
+  return undeliveredNotes(scope.host.pendingNotes(scope.bound.requestId, scope.bound.attemptId), newMessages).length > 0
 }
 
 /** ★1128k（团队 V2 隔离第一层）：成员会话的**写路径守卫** —— 只能写自己的独立工作树。
@@ -16276,8 +16705,9 @@ function feedMemberEvent(parentId: string, memberId: string, agent: any, event: 
   }
   /* ★1032（P45）：**入口话不进会话**（协议事实：每趟 run 的第一条 user 就是入口，已由派活方记录）。
      不吞掉的话窗口里会多出一条"开始执行你的任务单（步骤…）bb_write…"的内部提示。 */
-  if (String(event?.type) === 'message_start' && String((event as any)?.message?.role) === 'user') {
-    if (!memberEntrySeen.has(sid)) { memberEntrySeen.add(sid); return }
+  if (!memberEntrySeen.has(sid) && event?.message?.role === 'user') {
+    if (event.type === 'message_start') return
+    if (event.type === 'message_end') { memberEntrySeen.add(sid); return }
   }
   handleAgentEvent(sid, event)
   if (String(event?.type) === 'agent_end') {
@@ -16448,9 +16878,13 @@ interface TurnAccumulator {
   hopIds?: string[]
   /** 上一跳的 id（message_end 记下，下次封边界时用） */
   pendingHopId?: string
-  /** 上一次 text/thinking delta（模型流式末段可能重复推送相同增量，去重防累积） */
+  /** 最后一次 text/thinking delta（模型流式末段可能重复推送相同增量，去重防累积） */
   lastTextDelta: string
   lastReasoningDelta: string
+  /** ★1205（写文件过程态）：模型**正在生成**的写类工具参数 —— 参数收完/工具开跑即清。
+   *  为什么放在累加器：底座 agent 循环拿的是 `_state.messages.slice()`（浅拷贝，agent.js:299），
+   *  参数期这条半成品消息不在 state.messages 里，投影扫不到；只能由收事件的一侧持有。 */
+  liveTool?: { callId: string; name: string; argsRaw: string; at: number }
   /** ★1014g：疑似"上游工具调用标记泄漏"、先攒着的一截正文 —— 攒着期间**不进 text**
    *  ⇒ 前端流式/落库/历史都看不到乱码（详见 upstreamLeak.ts 的流式闸门注释） */
   holdLeak?: string
@@ -16618,7 +17052,7 @@ function projectTurnBlocksOf(sessionId: string, msgs: any[], from: number, to: n
               /* ★1128：回归卡的结构化事实（okCount / failCount / members）由后端写在消息 `_inject.report`
                  上（随会话落盘），这里**原样透传**；老批次没有这个对象 ⇒ 就不出现这几个字段。 */
               out.push({ kind: 'team-return', batchId, id: mid, msgId: mid, turnId: tid,
-                label: injectLabelOf(m), ...noticeMembersOf(session, m), ...teamReturnReportOf(m) })
+                label: injectLabelOf(m), ...noticeMembersOf(session, m), ...teamReturnReportOf(session, m) })
             }
             continue
           }
@@ -16626,7 +17060,13 @@ function projectTurnBlocksOf(sessionId: string, msgs: any[], from: number, to: n
              （index=5），所以投影按消息顺序遍历就必然落在中间；产出 `kind:'steer'` 块交给前端渲染。
              `injectMergesIntoPrev` 已保证 kind==='steer' 恒属本轮（不看时序），因此不会切成新轮。 */
           if (m.role === 'user' && String((m as any)?._inject?.kind || '') === 'steer') {
-            const tx = String(injectedUserText(m) || '').trim()
+            /* ★1205-2（老板实测"插话的图片没了"）：插话块与用户轮**同一套取文口径** ——
+               落盘的多段结构先用 `contentToSegments` + `segsToMarkedText` 还原成带 `[[图片:N]]`
+               标记的文本（位置由后端给，前端只按标记画）。
+               原来这里直接 `injectedUserText(m)`（只拼文字段，标记在落盘时已被拆走）⇒ 文本里没有标记，
+               图片虽然放进了 block.images，前端却没有"该画在哪"的依据 ⇒ 整张图不显示。 */
+            const _segsC = contentToSegments(Array.isArray(m.content) ? m.content : [])
+            const tx = String(_segsC ? segsToMarkedText(_segsC) : (injectedUserText(m) || '')).trim()
             /* ★1027f：带上 `cmid`（= 发送时的 clientMessageId）——前端据此判断"这条插话真的注入了吗"，
                从而把排队条上的「等待插话中」行撤掉。这是**补全权威信息**：消息本身就有这个字段，
                只是原来没透传到投影块上（pi 的 steer 注入不一定发 message_start，前端没有别的信号可用）。 */
@@ -16822,6 +17262,19 @@ function projectTurnBlocksOf(sessionId: string, msgs: any[], from: number, to: n
            现在唯一来源 = `broadcastTurnRetry()` 的 `turn_retry` 事件（见 emitLlmRetry 上方注释）。
            投影里**故意**不产出 retry：刷新/resync 拿不回它 —— 那是正确的，瞬时态本就该消失。 */
         /* ★1112：正文阶段（final/process）在**出口处**统一打标 —— 只此一处口径，调用方不再自己判。 */
+        /* ★1129 / ★1131：**截图附件的地址与"还在不在"，只在后端这一处判定**（唯一出口，两个分支都经过）。
+           覆盖两种工具形态（见 `shotRefOfDetails`）：`shotRef`（send_screenshot/生图）与
+           `shotSaved.rel`（`wb_screenshot save=`）—— 上一版只算 `shotRef`，第二种形态直接不渲染。
+           出口只给渲染层三个字段，前端一个都不自己算：
+             · `shotUrl`     —— 可直接用的地址（相对服务路径，前端只接 BRIDGE_URL）；
+                                **绝不给前端绝对路径**（abs 只留在后端/画廊侧）
+             · `shotMissing` —— 该地址**取不到字节**（文件被删/工作区搬走）⇒ 前端显示"截图已丢失"，
+                                不许静默消失
+             · `shotName`    —— 文件名（占位文案要能说清是哪一张）
+           新数据 persistShot 已带 shotUrl（会话资产，与"谁在看"无关），这里原样保留、不覆盖。 */
+        for (const b of out as any[]) {
+          if (b?.details && typeof b.details === 'object') b.details = deriveShotFields(String(sessionId || ''), b.details)
+        }
         return markTextPhase(out)
       }
 
@@ -16832,6 +17285,74 @@ function projectTurnBlocksOf(sessionId: string, msgs: any[], from: number, to: n
    ⇒ 只判 `c.asset` 在运行时**永远不成立**（实测 101 轮 prompt.images 全空 —— 老大抓到的就是这个）。
    内存态先 `ensureFromBase64` 落成资产（内容寻址天然去重，已有文件不重写），再拼相对 URL。
    ⚠️ 不能直接回 base64 data URL —— 每张几 MB，回包会被撑爆（正是当初做资产剥离的原因）。 */
+/** ★1205（图片消息结构化 · 阶段1）：把正文里的 `[[图片:N]]` 排版标记拆成**结构化分段**。
+ *
+ *  为什么要有它：位置信息现在被编码在**一段纯文本**里 —— 模型会看见并学舌（实测：用户原话
+ *  `[[图片:0]]这svg画的…` 原样进了上下文，模型随后回出这个标记），前端也只能靠正则还原。
+ *  拆段之后，位置由**数组顺序**表达（与 WorkBuddy / OpenAI 的 content 块同构），不需要任何标记。
+ *
+ *  老消息不需要迁移：有标记就切段，没标记就是单段文本（读旧写新）。
+ *  注意：`text` 字段**照旧保留原文**（含标记）—— 老渲染路径靠它活着，这是兼容层，不是冗余。 */
+function splitImageMarkerSegments(text: string): Array<{ type: 'text'; text: string } | { type: 'image'; index: number }> {
+  const s = String(text || '')
+  const re = /\[\[图片:(\d+)\]\]/g
+  const out: Array<{ type: 'text'; text: string } | { type: 'image'; index: number }> = []
+  let last = 0
+  let m: RegExpExecArray | null
+  while ((m = re.exec(s))) {
+    const before = s.slice(last, m.index)
+    if (before) out.push({ type: 'text', text: before })
+    out.push({ type: 'image', index: Number(m[1]) })
+    last = m.index + m[0].length
+  }
+  const tail = s.slice(last)
+  if (tail) out.push({ type: 'text', text: tail })
+  return out
+}
+
+/** ★1205（图片消息结构化 · 阶段2）：**直接从 content 的多段结构**产出分段。
+ *
+ *  返回 null = 这条消息的图片位置写在**文本的标记里**（老形态），调用方回退到按标记切
+ *  （`splitImageMarkerSegments`）—— 读旧写新，不是兜底。 */
+function contentToSegments(content: any[]): Array<{ type: 'text'; text: string } | { type: 'image'; index: number }> | null {
+  const cs = Array.isArray(content) ? content : []
+  const firstImg = cs.findIndex((c: any) => c?.type === 'image')
+  if (firstImg < 0) return null
+  /* 判据（★1205 修，老板实测"插话的图没了"）：**看文字段里有没有残留 `[[图片:N]]` 标记**，
+     不是"图片后面还有没有字"。
+     为什么改：老判据把"图恰好在末尾"的新结构判成老形态 —— 落盘的 `[text, image]` 和老形态
+     "一段文字 + 尾巴一排图"长得完全一样。于是返回 null 让调用方按标记切，可标记在落盘时
+     已经被拆进 image 块了 ⇒ 图**直接消失**（实测影响：255 条带图用户消息 + 所有末尾带图的插话）。
+     **位置由谁表达就用谁判**：
+       · 文本里有标记 ⇒ 位置在文本里（老形态），交给 splitImageMarkerSegments；
+       · 文本里没有标记、却有 image 块 ⇒ 位置就是数组顺序（新结构），这里直接产分段。 */
+  const _allText = cs.filter((c: any) => c?.type === 'text').map((c: any) => String(c.text || '')).join('')
+  if (/\[\[图片:\d+\]\]/.test(_allText)) return null
+  const out: Array<{ type: 'text'; text: string } | { type: 'image'; index: number }> = []
+  let imgIdx = 0
+  for (const c of cs) {
+    if (c?.type === 'text') {
+      const t = String(c.text || '')
+      if (t) out.push({ type: 'text', text: t })
+    } else if (c?.type === 'image') {
+      out.push({ type: 'image', index: imgIdx++ })
+    }
+  }
+  return out.some((s) => s.type === 'image') ? out : null
+}
+
+/** ★1205（阶段2）：分段 → 带标记的纯文本。
+ *  为什么还要还原：**老渲染器**（前端气泡、中断/预览摘要、搜索）都按 `[[图片:N]]` 解析。
+ *  新消息落盘是多段结构，`text` 字段就从这里还原出来 —— 老渲染零改动，新渲染用 segments。 */
+function segsToMarkedText(segs: Array<{ type: 'text'; text: string } | { type: 'image'; index: number }>): string {
+  let out = ''
+  for (const s of segs) {
+    if (s.type === 'text') out += s.text
+    else out += `[[图片:${s.index}]]`
+  }
+  return out
+}
+
 function imageUrlsOf(content: any[]): string[] {
   const out: string[] = []
   for (const c of (Array.isArray(content) ? content : [])) {
@@ -16846,6 +17367,175 @@ function imageUrlsOf(content: any[]): string[] {
   }
   return out
 }
+
+/** 截断「第 turnIndex 轮」及其之后 —— **全仓唯一实现**（session.deleteTurn 与 session.prompt 的编辑重发共用）。
+ *
+ *  为什么必须唯一：transcript（pi 的消息数组，下一轮真正喂模型的）与 DSH messages（展示兜底）是
+ *  两套数组、两套轮号口径，各写一份切法必然漂移 —— 0924 实测过「编辑后还是两条」「删错轮」。
+ *
+ *  ★1205 结构修（老板实测「编辑发送有时候失败」，全库 6635 轮里 82 轮踩到）：
+ *  切点（第 N 轮的 user 消息）可能正好落在**一次工具调用组的中间** —— assistant 已经发出 toolCall，
+ *  插话/追问作为 user 消息先落盘，toolResult 后到。按「轮」硬切会把 toolResult 划进新区间、
+ *  把 toolCall 留在旧区间 ⇒ 剩下的历史出现**孤儿 toolCall** ⇒ 下一次请求被网关 400 拒。
+ *  以前的做法是「检测到就抛错」（用户只看到一句「编辑重发失败」）。现在按结构处理：
+ *  **把悬空 toolCall 所属的 assistant 消息一并带进删除区间**（区间向前扩到自洽为止）——
+ *  这是「删完的历史必须自洽」的必然要求，不是容错。
+ *  扩到上一轮的用户消息之前仍不自洽 ⇒ 明确拒绝并说清原因：
+ *  那种情况要吃掉不止一整轮，不是用户点的那一下能代表的范围。
+ */
+interface TurnCutPlan { tr: any[]; start: number; cutFrom: number; end: number; userCount: number; extTs: number[] }
+
+function planTurnCut(sessionId: string, turnIndex: number, opts: { includeUser: boolean; deleteAfter: boolean }): TurnCutPlan {
+  const ds: any = sessions.get(sessionId)
+  if (!ds) throw new Error('session not found')
+  /* 只有「主 agent 这一轮真的在说话」才必须拦住（★1104-O：成员/分身在自己的会话里跑，不读这份投影）。 */
+  if (ds.mainRunning === true || sessionAgentBusy(sessionId)) throw new Error('AI 正在回复中，请先停止再试')
+  if (!Number.isInteger(turnIndex) || turnIndex < 1) throw new Error('turnIndex 非法（应为 ≥1 的整数）')
+  // 取 pi 格式 transcript：实时 agent 状态优先（下一轮真正喂模型的数组），回退持久化快照
+  const dsAgent = agents.get(sessionId) as any
+  const live: any[] | undefined = dsAgent?.state.messages
+  const tr: any[] = Array.isArray(live) && live.length > 0 ? live : (Array.isArray(ds.transcript) ? ds.transcript : [])
+  if (tr.length === 0) throw new Error('该会话没有可删除的消息')
+  // 第 turnIndex 条**真实** user 消息（跳过注入指令：它不是用户轮，不入轮次计数）
+  const userIdx: number[] = []
+  for (let i = 0; i < tr.length; i++) {
+    const m = tr[i]
+    if (isInjectedUserMsg(m)) continue
+    if (m?.role !== 'user') continue
+    userIdx.push(i)
+  }
+  if (userIdx.length < turnIndex) throw new Error('轮次越界：当前只有 ' + userIdx.length + ' 轮')
+  const start = userIdx[turnIndex - 1]
+  /* ★1020ak：编辑重发的语义是「从这里重新开始」 ⇒ deleteAfter=true 截断到末尾
+     （后续轮次基于旧内容的回答展开，必须一并作废，否则会作为上下文喂给模型）。
+     默认 false = 只删该轮（保留「单删某轮」的既有语义）。 */
+  const end = opts.deleteAfter ? tr.length : (turnIndex < userIdx.length ? userIdx[turnIndex] : tr.length)
+  let cutFrom = opts.includeUser ? start : start + 1
+  if (end - cutFrom <= 0) throw new Error('该轮没有可删除的 AI 回复')
+
+  /* ── 自洽化：把悬空 toolCall 所属的 assistant 消息一并带走 ──
+     lowerLimit = 上一轮那条 user 消息之后（吃不进上一整轮）。 */
+  const lowerLimit = turnIndex >= 2 ? userIdx[turnIndex - 2] + 1 : 0
+  const callOwner = new Map<string, number>()
+  for (let i = 0; i < tr.length; i++) {
+    const m: any = tr[i]
+    if (!Array.isArray(m?.content)) continue
+    for (const c of m.content) {
+      if ((c?.type === 'toolCall' || c?.type === 'tool_use') && c.id) callOwner.set(String(c.id), i)
+    }
+  }
+  for (let guard = 0; guard < 16; guard++) {
+    const callIds = new Set<string>()
+    const resultIds = new Set<string>()
+    const scan = (m: any) => {
+      if (Array.isArray(m?.content)) for (const c of m.content) {
+        if ((c?.type === 'toolCall' || c?.type === 'tool_use') && c.id) callIds.add(String(c.id))
+        if (c?.type === 'tool_result' && c.toolUseId) resultIds.add(String(c.toolUseId))
+      }
+      if (m?.role === 'toolResult' && m.toolCallId) resultIds.add(String(m.toolCallId))
+    }
+    for (let i = cutFrom; i < end; i++) scan(tr[i])
+    let need = cutFrom
+    for (const id of resultIds) {
+      if (callIds.has(id)) continue
+      const owner = callOwner.get(id)
+      if (owner !== undefined && owner < cutFrom) need = Math.min(need, owner)
+    }
+    if (need >= cutFrom) break
+    if (need < lowerLimit) throw new Error('这一轮与上一轮的工具调用交织在一起（会吃掉整轮回复），请先删掉上面那一轮再编辑')
+    cutFrom = need
+  }
+
+  /* ── 硬断言：扩完之后必须**双向配对完整**，否则删掉就会留孤儿 ⇒ 下一轮 400 ── */
+  {
+    const callIds = new Set<string>()
+    const resultIds = new Set<string>()
+    const outerCallIds = new Set<string>()
+    const outerResultIds = new Set<string>()
+    const scan = (m: any, calls: Set<string>, results: Set<string>) => {
+      if (Array.isArray(m?.content)) for (const c of m.content) {
+        if ((c?.type === 'toolCall' || c?.type === 'tool_use') && c.id) calls.add(String(c.id))
+        if (c?.type === 'tool_result' && c.toolUseId) results.add(String(c.toolUseId))
+      }
+      if (m?.role === 'toolResult' && m.toolCallId) results.add(String(m.toolCallId))
+    }
+    for (let i = cutFrom; i < end; i++) scan(tr[i], callIds, resultIds)
+    for (let i = 0; i < tr.length; i++) { if (i >= cutFrom && i < end) continue; scan(tr[i], outerCallIds, outerResultIds) }
+    for (const id of callIds) if (!resultIds.has(id) && outerResultIds.has(id)) throw new Error('该轮与相邻轮次交织（工具调用结果被插话隔开），暂不能删除')
+    for (const id of resultIds) if (!callIds.has(id) && outerCallIds.has(id)) throw new Error('该轮与相邻轮次交织（工具调用结果被插话隔开），暂不能删除')
+  }
+
+  /* 自洽外扩带进来的消息（= start 之前那几条 assistant）—— DSH messages 侧按时间戳同步移除，
+     两套数组必须同口径，否则展示兜底路径会留下「已经删掉的回复」。 */
+  const extTs: number[] = []
+  for (let i = cutFrom; i < start; i++) {
+    const ts = Number(tr[i]?.timestamp)
+    if (ts) extTs.push(ts)
+  }
+  return { tr, start, cutFrom, end, userCount: userIdx.length, extTs }
+}
+
+/** 应用 planTurnCut 的结论：三处数组 + turnMetas + fileHistory 一次改完。返回移除条数。 */
+function applyTurnCut(sessionId: string, plan: TurnCutPlan, turnIndex: number, includeUser: boolean): number {
+  const ds: any = sessions.get(sessionId)
+  const { tr, cutFrom, end, extTs } = plan
+  const next = [...tr.slice(0, cutFrom), ...tr.slice(end)]
+  const removedCount = end - cutFrom
+  // ① 实时 agent 状态 = 下一轮真正喂模型的数组（整体重建，避免 feed 混入旧数组）
+  const dsAgent = agents.get(sessionId) as any
+  if (Array.isArray(dsAgent?.state?.messages) && dsAgent.state.messages.length > 0) {
+    dsAgent.state.messages = next.map((m: any) => m)
+  }
+  // ② 持久化快照（消息对象在本流程里只读，浅拷贝数组已足够 —— 深拷贝是几千条消息时的卡顿主因）
+  ds.transcript = next.slice()
+  // ③ DSH 累积消息（展示兜底）：同口径删（跳过注入），并先摘掉自洽外扩带进来的上一轮尾巴
+  if (Array.isArray(ds.messages)) {
+    const extSet = new Set(extTs)
+    const removedExt = extSet.size ? ds.messages.filter((m: any) => extSet.has(Number(m?.timestamp))) : []
+    if (removedExt.length) ds.messages = ds.messages.filter((m: any) => !extSet.has(Number(m?.timestamp)))
+    const dshUserIdx: number[] = []
+    for (let i = 0; i < ds.messages.length; i++) {
+      const m: any = ds.messages[i]
+      if (isInjectedUserMsg(m)) continue
+      if (m?.role !== 'user') continue
+      dshUserIdx.push(i)
+    }
+    if (dshUserIdx.length >= turnIndex) {
+      const dStart = dshUserIdx[turnIndex - 1]
+      const dEnd = turnIndex < dshUserIdx.length ? dshUserIdx[turnIndex] : ds.messages.length
+      const dFrom = includeUser ? dStart : dStart + 1
+      const removedDsh = [...removedExt, ...ds.messages.slice(dFrom, dEnd)]
+      ds.messages.splice(dFrom, dEnd - dFrom)
+      /* ★0924：删轮必须留痕 —— 「编辑后还是两条」这类问题靠这三组数字一眼判断是两套口径错位还是压根没删到。 */
+      sessionLog(sessionId, 'info', 'llm', '删轮留痕：turnIndex=' + turnIndex + '｜transcript 真实用户轮=' + plan.userCount + '（删 ' + removedCount + ' 条，区间 ' + cutFrom + '~' + end + (extTs.length ? '，含前轮未闭合工具段 ' + extTs.length + ' 条' : '') + '）｜DSH 用户轮=' + dshUserIdx.length + '（删 DSH ' + removedDsh.length + ' 条）｜includeUser=' + includeUser)
+      // 该轮 turnMetas 一并移除（ts 锚点匹配被删 assistant 消息）
+      if (Array.isArray(ds.turnMetas) && removedDsh.length) {
+        const tsSet = new Set(removedDsh.map((m: any) => Number(m.timestamp)).filter(Boolean))
+        ds.turnMetas = ds.turnMetas.filter((t: any) => !tsSet.has(Number(t.ts)))
+      }
+    } else if (Array.isArray(ds.turnMetas) && removedExt.length) {
+      // DSH 侧没有这一轮（两套数组本来就不同步）⇒ 外扩部分仍要记账，否则统计会算到已删的回复上
+      const tsSet = new Set(removedExt.map((m: any) => Number(m.timestamp)).filter(Boolean))
+      ds.turnMetas = ds.turnMetas.filter((t: any) => !tsSet.has(Number(t.ts)))
+    }
+  }
+  // ④ fileHistory 轮次号重编号：删掉第 N 轮后，后面的整体 -1（撤销面板轮号不串位）
+  //    被删轮的文件变更不动（文件已落盘，撤销面板仍可回退它们），只把 turnIndex > N 的减 1
+  if (ds.workDir) {
+    try {
+      const changes = listChanges(ds.workDir)
+      let touched = false
+      for (const ch of changes) {
+        if (typeof ch.turnIndex === 'number' && ch.turnIndex > turnIndex) { ch.turnIndex -= 1; touched = true }
+      }
+      if (touched) saveChanges(ds.workDir, changes)
+    } catch { /* 历史文件缺失不影响删除 */ }
+  }
+  ds.updatedAt = Date.now()
+  schedulePersist()
+  return removedCount
+}
+
 
 /* ══ ★1030（**两条渲染路径统一基准**）：渲染用消息数组的**唯一装配入口** ═══════════════
    问题（实测证据，不是推测）：`session.history` 装配 `session.transcript` 做基准，
@@ -17069,48 +17759,45 @@ function turnOrdMapOf(msgs: any[], session: any): Map<number, number> {
   return map
 }
 
-/** 按**轮的起点消息 id** 算稳定轮序 —— 给 `turn-open` / `message_added` 这类
- *  **不在 buildTurns 循环里**的下发点用（★1130）。
- *
- *  为什么需要：老板实测的现场是「**AI 回复中**，尤其**大量后台任务回归**时」——
- *  那正是 `turn-open`（注入开新段）和 `message_added`（新用户消息回显）两条实时帧密集触发的时刻。
- *  这两条帧原来只带 `turnId/turnIndex`，不带位置 ⇒ 前端只能建一个"没有位置"的轮壳
- *  ⇒ 下一帧合并时整帧退化成"不排序"，临时壳也可能被排错。
- *
- *  口径与 `buildTurns` / `buildTurnProjection` **同一个函数**（`turnOrdMapOf`）；
- *  消息还没进装配基准（极早期）⇒ 返回 0，前端据此留痕、不猜位置。
- */
-/* ★1127（结构性）：**算不出轮序 = 缺陷，必须留证据**。
-   原来这里静默 `return 0`，于是"某轮没有位置"这件事在后端一点痕迹都没有，
-   排查只能靠前端 console —— 而老板的安装版屏蔽了快捷键，现场根本取不到。
-   现在：0 一律写会话日志（含原因分类 + 那条消息到底在不在装配基准里），同 (sid,oid) 只报一次。 */
-const _ordMissReported = new Set<string>()
-function turnOrdOfOpeningId(sessionId: string, openingMsgId: string): number {
-  const sid = String(sessionId || '')
-  const oid = String(openingMsgId || '')
-  if (!sid || !oid) return 0
-  const session = sessions.get(sid)
-  if (!session) return 0
-  let msgs: any[] = []
-  let why = ''
-  try {
-    msgs = renderMessagesOf(sid, session, { withSubRuns: false })
-    const map = turnOrdMapOf(msgs, session)
-    for (const [i, ord] of map) if (String((msgs[i] as any)?.id || '') === oid) return ord
-    const inBase = msgs.some((m: any) => String(m?.id || '') === oid)
-    why = inBase
-      ? '消息在装配基准里但不是轮起点（turnOrdMapOf 没给它 ord）'
-      : '消息还没进装配基准（广播早于落盘/装配）'
-  } catch (e: any) {
-    why = '装配抛错：' + String(e?.message || e).slice(0, 160)
+// 完整历史确定前缀；已接收消息以最后一个共同 ID 确定续接点。
+// 模型上下文不参与轮序：它可以只有当前轮，甚至没有历史 ID。
+function committedTurnTimelineOf(sessionId: string, session: any): any[] {
+  const history = renderMessagesOf(sessionId, session, { withSubRuns: false })
+  const committed = session.messages as any[]
+  const ids = new Set(history.map(m => m?.id).filter(Boolean))
+  const checkpoint = committed.findLastIndex(m => m?.id && ids.has(m.id))
+  // 两份已存记录没有可核验的续接点时，不把未对齐的整份消息当成新尾巴。
+  if (checkpoint < 0 && history.some(m => m?.role === 'user')) return history
+  const member = session.parentSessionId && session.memberId
+  return history.concat(committed.slice(checkpoint + 1).filter(m =>
+    !ids.has(m?.id) && !(member && isMemberKickoffMessage(m))))
+}
+
+// 并入型注入取它实际所属的段，不从 id 前缀猜。
+function committedTurnPositionOf(sessionId: string, openingMsgId: string): { ord: number; turnIndex: number } | undefined {
+  const session = sessions.get(sessionId)
+  if (!session || !openingMsgId) return undefined
+  const messages = committedTurnTimelineOf(sessionId, session)
+  const index = messages.findIndex(m => m?.role === 'user' && (isInjectedUserMsg(m) ? injectedTurnId(m) : m.id) === openingMsgId)
+  if (index >= 0) {
+    let owner: number | undefined
+    let ord: number | undefined
+    for (const [start, position] of turnOrdMapOf(messages, session)) {
+      if (start > index) break
+      owner = start
+      ord = position
+    }
+    if (owner !== undefined && ord !== undefined) {
+      const turnIndex = messages.slice(0, owner + 1).filter(m => m?.role === 'user' && !isInjectedUserMsg(m)).length
+      return { ord, turnIndex }
+    }
   }
-  const key = sid + '|' + oid
-  if (_ordMissReported.size > 500) _ordMissReported.clear()
-  if (!_ordMissReported.has(key)) {
-    _ordMissReported.add(key)
-    sessionLog(sid, 'error', 'lifecycle', `[轮序缺失] 算不出 openingId=${oid.slice(0, 12)} 的稳定轮序 —— ${why}。前端拿不到位置就无法定位这一轮（缺陷，不是正常态）`, { openingMsgId: oid, msgsCount: msgs.length })
-  }
-  return 0
+  sessionLog(sessionId, 'error', 'lifecycle', '[轮序缺失] 已提交的消息没有投影位置', { openingMsgId, msgsCount: messages.length })
+  return undefined
+}
+
+function turnOrdOfOpeningId(sessionId: string, openingMsgId: string): number | undefined {
+  return committedTurnPositionOf(sessionId, openingMsgId)?.ord
 }
 
 /* ★1127（**提示词幂等判据**）：同一个 `rpcId` 是否已经被收下过。
@@ -17138,53 +17825,52 @@ function promptDupReason(sessionId: string, rpcId: string): 'running' | 'queued'
   return null
 }
 
+// 实时投影与回显共用正式的历史前缀 + 已提交的实时尾部。
+function liveRenderTimelineOf(sessionId: string, session: any): any[] {
+  const _liveMsgs = agentForSession(sessionId)?.state?.messages
+  const _baseMsgs: any[] = renderMessagesOf(sessionId, session, { live: Array.isArray(_liveMsgs) ? _liveMsgs : undefined, withSubRuns: false })
+  let _msgs: any[]
+  if (!_baseMsgs.length) {
+    _msgs = Array.isArray(_liveMsgs) ? _liveMsgs : []
+  } else if (!Array.isArray(_liveMsgs) || _liveMsgs.length === 0) {
+    _msgs = _baseMsgs
+  } else {
+    /* ★1032（P46）：**已落库的部分钉在 live 上，靠"共同锚点"而不是"最后一条 id"**。
+       原来只拿 base 最后一条的 id 去 live 里找：可是**用户消息的 id 两边天生不一样**
+       （DSH 用 clientMessageId、pi 自己生成）⇒ 每轮开头必然"对齐失败"，于是打一条警告 +
+       整段改用 live 全量。那是**一条仲裁路径**（base 明明有内容却被整个丢掉），日志还被刷屏。
+       现在：从 base 末尾往前找**第一条在 live 里也存在的消息**（按 id）当锚点，
+       base[0..锚点) + live[锚点..] —— 已落库的一条不少，live 的新尾巴照常接上。
+       一条共同消息都没有（首轮 / 刚重启）⇒ live 就是全量，这不需要仲裁。 */
+    const _liveIdx = new Map<string, number>()
+    for (let i = 0; i < _liveMsgs.length; i++) {
+      const id = String((_liveMsgs[i] as any)?.id || '')
+      if (id) _liveIdx.set(id, i)
+    }
+    let _anchor = -1
+    for (let i = _baseMsgs.length - 1; i >= 0; i--) {
+      const id = String((_baseMsgs[i] as any)?.id || '')
+      if (!id) continue
+      const k = _liveIdx.get(id)
+      if (k != null) { _anchor = i; break }
+    }
+    if (_anchor < 0) {
+      _msgs = _liveMsgs
+    } else {
+      const k = _liveIdx.get(String((_baseMsgs[_anchor] as any)?.id || '')) as number
+      _msgs = _baseMsgs.slice(0, _anchor).concat(_liveMsgs.slice(k))
+    }
+  }
+  return _msgs
+}
+
 function buildTurnProjection(sessionId: string, opts?: { requireRunning?: boolean }): any | null {
       const session = sessions.get(sessionId)
       if (!session) return null
         if ((opts?.requireRunning ?? true) && session.status !== 'running') return null
         const t = turnAccumulators.get(sessionId) as any
-        /* ★1030（**两条渲染路径统一基准**）：partial 的基准与 `session.history` 走**同一个装配入口**
-           `renderMessagesOf`。原来 history 用 `session.transcript`、partial 用 `session.messages` ——
-           同一轮在两条路上算出不同的 `from` 与块身份 ⇒ 前端 `mergeStreamTurns` 匹配不上
-           ⇒ "实时少内容 / 同一段两份 / 通知掉末尾 / 刷新才对"（1025~1028 反复对账的病根）。
-           口径：基准 = 磁盘权威 transcript（压缩不改它，1028 实测）；live 只补"还没落盘的尾部"；
-           思考回填由装配入口统一做（messages 是思考的唯一来源，transcript 的 thinking 是重复全量）。
-           · 对齐不上 ⇒ 用 live 全量（更新更全）；live 也空 ⇒ 本帧不推 —— 绝不"清空再补"。
-           · 装配入口带缓存（源引用+长度作键）：实时帧每 100ms 调一次，不能每帧全量重装配。 */
-        const _liveMsgs = agents.get(sessionId)?.state?.messages
-        const _baseMsgs: any[] = renderMessagesOf(sessionId, session, { live: Array.isArray(_liveMsgs) ? _liveMsgs : undefined, withSubRuns: false })
-        let _msgs: any[]
-        if (!_baseMsgs.length) {
-          _msgs = Array.isArray(_liveMsgs) ? _liveMsgs : []
-        } else if (!Array.isArray(_liveMsgs) || _liveMsgs.length === 0) {
-          _msgs = _baseMsgs
-        } else {
-          /* ★1032（P46）：**已落库的部分钉在 live 上，靠"共同锚点"而不是"最后一条 id"**。
-             原来只拿 base 最后一条的 id 去 live 里找：可是**用户消息的 id 两边天生不一样**
-             （DSH 用 clientMessageId、pi 自己生成）⇒ 每轮开头必然"对齐失败"，于是打一条警告 +
-             整段改用 live 全量。那是**一条仲裁路径**（base 明明有内容却被整个丢掉），日志还被刷屏。
-             现在：从 base 末尾往前找**第一条在 live 里也存在的消息**（按 id）当锚点，
-             base[0..锚点) + live[锚点..] —— 已落库的一条不少，live 的新尾巴照常接上。
-             一条共同消息都没有（首轮 / 刚重启）⇒ live 就是全量，这不需要仲裁。 */
-          const _liveIdx = new Map<string, number>()
-          for (let i = 0; i < _liveMsgs.length; i++) {
-            const id = String((_liveMsgs[i] as any)?.id || '')
-            if (id) _liveIdx.set(id, i)
-          }
-          let _anchor = -1
-          for (let i = _baseMsgs.length - 1; i >= 0; i--) {
-            const id = String((_baseMsgs[i] as any)?.id || '')
-            if (!id) continue
-            const k = _liveIdx.get(id)
-            if (k != null) { _anchor = i; break }
-          }
-          if (_anchor < 0) {
-            _msgs = _liveMsgs
-          } else {
-            const k = _liveIdx.get(String((_baseMsgs[_anchor] as any)?.id || '')) as number
-            _msgs = _baseMsgs.slice(0, _anchor).concat(_liveMsgs.slice(k))
-          }
-        }
+        /* 实时列表只用于拼本轮内容；绝对位置由 committedTurnPositionOf 读取。 */
+        const _msgs = liveRenderTimelineOf(sessionId, session)
         /* ★1025：本轮起点 = 最后一段的起点（同一判据）—— 只认"最后一条真实 user"会把新段的块算进上一段。 */
         let _lu = -1
         for (let i = _msgs.length - 1; i >= 0; i--) {
@@ -17202,6 +17888,25 @@ function buildTurnProjection(sessionId: string, opts?: { requireRunning?: boolea
         const _kind: TurnKind | '' = _opening && _opening.role === 'user' ? turnKindOf(_opening) : ''
         const blocks: any[] = _lu >= 0
           ? projectTurnBlocksOf(sessionId, _msgs, teamReturnIdentity(_opening) ? _lu : _lu + 1, _msgs.length, _turnId) : []
+        /* ★1205（写文件过程态）：**正在生成的工具参数** —— 补一块 running 工具块。
+           为什么必须由累加器补：底座 agent 循环拿的是 `_state.messages.slice()`（浅拷贝，
+           agent.js:299），参数期这条半成品消息**不在 state.messages 里** ⇒ 上面的投影扫不到
+           （实测：不补的话整段参数期一帧工具块都没有）。数据仍来自后端事件本身，前端零拼接。
+           只在"该 callId 还没有真实块"时补：工具一开始执行，sequence 里就有真块，这里自然不再命中；
+           callId 是块身份 ⇒ 前端不会出现两行。 */
+        const _liveTool = t?.liveTool
+        if (_liveTool?.name && !blocks.some((b: any) => b?.kind === 'tool' && String(b.callId || '') === String(_liveTool.callId || ''))) {
+          blocks.push({
+            kind: 'tool',
+            callId: String(_liveTool.callId || ''),
+            name: String(_liveTool.name || ''),
+            argsRaw: String(_liveTool.argsRaw || ''),
+            status: 'running',
+            startedAt: Number(_liveTool.at) || Date.now(),
+            ...(_turnId ? { turnId: _turnId } : {}),
+            time: Number(_liveTool.at) || Date.now(),
+          })
+        }
         /* 已**拿到结果**的工具 callId —— 尾巴里只追加"还没拿到结果"的工具。
            ══ ★k4（实测"截图实时不显示、刷新才有"的**真根因**）══
            病：这里原来是 `blocks.filter(b => b.kind === 'tool' && b.callId)` ——
@@ -17343,9 +18048,13 @@ function buildTurnProjection(sessionId: string, opts?: { requireRunning?: boolea
                 const res2 = _parts2.filter((x: any) => x?.type === 'text').map((x: any) => String(x.text || '')).join('\n')
                 blk.status = (r2 as any)?.isError ? 'error' : 'done'
                 blk.result = res2
-                /* ★1035-D3：工具结果的 structured details（截图 shotRef 在这里）—— 与历史投影同口径透传。
-                   实时不带给前端的话，"刚截的图"要等刷新才出现。 */
-                if ((r2 as any)?.details) blk.details = (r2 as any).details
+                /* ★1035-D3：工具结果的 structured details（截图引用在这里）—— 与历史投影同口径透传。
+                   实时不带给前端的话，"刚截的图"要等刷新才出现。
+                   ★1131：**同一套附件派生**（地址 + 是否还在 + 文件名）也在这里补一次 ——
+                   否则实时帧上的块只有原始 details（没有 shotUrl），前端就没图可画，
+                   要等下一帧历史投影才有 ⇒ "刚截完的那张一闪不见/干脆不出现"。
+                   派生规则只写一份：`shotRefOfDetails` / `shotBytesMissing` / `deriveShotFields`。 */
+                if ((r2 as any)?.details) blk.details = deriveShotFields(String(sessionId || ''), (r2 as any).details)
               }
             }
           }
@@ -17375,10 +18084,8 @@ function buildTurnProjection(sessionId: string, opts?: { requireRunning?: boolea
         }
         const txt = blocks.filter((b) => b?.kind === 'text').map((b) => String(b.text || '')).join('')
         const rsn = blocks.filter((b) => b?.kind === 'reasoning').map((b) => String(b.text || '')).join('')
-        const _turnIndex = _lu >= 0 ? _msgs.slice(0, _lu + 1).filter((m: any) => m?.role === 'user' && !isInjectedUserMsg(m)).length : 0
-        /* ★1130：实时帧也必须带**稳定轮序** —— 否则前端只能把它当"没有位置"排到最后，
-           下一次历史回包就是老板实测的"旧轮跑到最新下面"。与 buildTurns 同一个函数、同一口径。 */
-        const _ord = _lu >= 0 ? (turnOrdMapOf(_msgs, session).get(_lu) || 0) : 0
+        // 内容可以来自裁剪后的实时列表，位置只按已接收的完整会话记录取。
+        const position = committedTurnPositionOf(sessionId, _turnId)
         return {
           /* ★1032-块身份：**不许用 turnId 伪造消息 id**（原来 `|| _turnId` 已删）。
              前端拿 `partial.id` 当块身份的"来源消息段"（`streamTurns.ts:559`）；
@@ -17388,9 +18095,7 @@ function buildTurnProjection(sessionId: string, opts?: { requireRunning?: boolea
           id: String((t as any)?.id || ''),
           /* ★1024a：轮身份随帧下发 —— 前端不再需要 `live:` 兜底、也不再自己造轮号 */
           turnId: _turnId,
-          turnIndex: _turnIndex,
-          /* ★1130：稳定轮序（前端排序唯一依据；缺它前端不会退回 MAX 猜测） */
-          ord: _ord,
+          ...(position ? { turnIndex: position.turnIndex, ord: position.ord } : {}),
           /* ★1032-TM（P87）：身份也随帧下发（历史/实时同判据）。取不到起点消息 ⇒ 不带该字段，
              前端会报"缺 kind"而不是自己猜一个。 */
           ...(_kind ? { kind: _kind } : {}),
@@ -17457,7 +18162,12 @@ function buildTurnProjection(sessionId: string, opts?: { requireRunning?: boolea
             const cs = Array.isArray(um.content) ? um.content : []
             const tx = cs.filter((c: any) => c?.type === 'text').map((c: any) => String(c.text || '')).join('\n')
             const imgs = imageUrlsOf(cs)
-            return { text: stripInjectedLines(tx), id: String(um.id || ''), ...(imgs.length ? { images: imgs } : {}) }
+            /* ★1205-阶段2：与历史侧**同口径** —— 多段结构优先（还原 text + 给 segments），
+               老消息回落到按标记切。两端必须同构，否则刷新前后不一样。 */
+            const _segsC = contentToSegments(cs)
+            const _ptx = _segsC ? segsToMarkedText(_segsC) : stripInjectedLines(tx)
+            const _psegs = _segsC || splitImageMarkerSegments(_ptx)
+            return { text: _ptx, id: String(um.id || ''), ...(imgs.length ? { images: imgs } : {}), ...(_psegs.some(s => s.type === 'image') ? { segments: _psegs } : {}) }
           })(),
         }
       }
@@ -19556,6 +20266,17 @@ function pushSessionStats(sessionId: string, force = false): void {
     lastUsage: lu ? { promptTokens: usageField(lu, 'promptTokens'), completionTokens: usageField(lu, 'completionTokens'), cacheReadTokens: usageField(lu, 'cacheReadTokens'), cacheWriteTokens: usageField(lu, 'cacheWriteTokens') } : null,
     timing: tm ? { llmMs: tm.llmMs || 0, ttftMs: tm.ttftMs || 0, toolMs: tm.toolMs || 0 } : null,
     usageTotals: ut ? { uncached: ut.uncached || 0, cacheRead: ut.cacheRead || 0, cacheWrite: ut.cacheWrite || 0, output: ut.output || 0, turns: ut.turns || 0, steps: ut.steps || 0, llmMs: ut.llmMs || 0, toolMs: ut.toolMs || 0, ttftMs: ut.ttftMs || 0, decodeMs: ut.decodeMs || 0 } : null,
+    /* ★1204（老板："本轮数据怎么变成未结算了，之前回复中也能正常显示"）：
+       `_hopCredit` 就是"本轮逐跳累加"的账本（结算时 turnUsageFrame 用的也是它，口径同源）。
+       这里把它原样给出，前端就能在还没结算时显示本轮真数（并标明"进行中"）。
+       turnSig 不匹配当前轮 ⇒ null（那是上一轮的残留增量，不是本轮的，不许拿它冒充）。 */
+    turnUsageSoFar: (() => {
+      const c: any = (session as any)._hopCredit
+      if (!c) return null
+      if (String(c.turnSig) !== String(Number(session.turnStartTime) || 0)) return null
+      if (!(Number(c.input) || Number(c.output) || Number(c.cacheRead) || Number(c.cacheWrite))) return null
+      return { promptTokens: Number(c.input) || 0, completionTokens: Number(c.output) || 0, cacheReadTokens: Number(c.cacheRead) || 0, cacheWriteTokens: Number(c.cacheWrite) || 0, steps: Number(c.steps) || 0 }
+    })(),
   }
   const sig = [
     frame.usedTokens, frame.maxTokens, frame.percent, frame.fromUsage ? 1 : 0, _disp.source,
@@ -19563,6 +20284,8 @@ function pushSessionStats(sessionId: string, force = false): void {
     frame.timing?.llmMs, frame.timing?.ttftMs, frame.timing?.toolMs,
     frame.usageTotals?.uncached, frame.usageTotals?.cacheRead, frame.usageTotals?.cacheWrite, frame.usageTotals?.output,
     frame.usageTotals?.turns, frame.usageTotals?.steps, frame.usageTotals?.llmMs, frame.usageTotals?.toolMs,
+    /* ★1204：本轮逐跳累计变了也要推（否则"进行中的本轮数字"只在别的字段变化时才刷新） */
+    frame.turnUsageSoFar?.promptTokens, frame.turnUsageSoFar?.completionTokens, frame.turnUsageSoFar?.cacheReadTokens, frame.turnUsageSoFar?.cacheWriteTokens,
   ].join('|')
   const prev = statsFrameLast.get(sessionId)
   if (prev && prev.sig === sig) return   /* 值没变 ⇒ 不推（不刷帧） */
@@ -19671,6 +20394,7 @@ function emitTurnSnapshot(sessionId: string, turn: TurnAccumulator, expectFinal:
     /* 轮身份/轮号：**投影优先**（它与历史同源）；投影没给才回落到累加器口径（缺字段取数，不是猜）。 */
     if ((proj as any).turnId) dshMsg.turnId = String((proj as any).turnId)
     if ((proj as any).turnIndex !== undefined) dshMsg.turnIndex = Number((proj as any).turnIndex)
+    if (proj.ord !== undefined) dshMsg.ord = proj.ord
     /* ★1032-TM（P87）：段身份随实时帧下发 —— 前端建轮/更新轮时用它，不再靠 `injected` 布尔或
        "turnIndex===0" 推断。只在投影给了的时候带（与 turnId/turnIndex 同一条纪律）。 */
     if ((proj as any).kind) dshMsg.kind = String((proj as any).kind)
@@ -21829,10 +22553,10 @@ function applyChannelModelOverride(s: SessionView, channel: string, botId: strin
     s.llmOverride = {
       providerId: prov.id,
       providerName: prov.name || prov.id,
-      base: endpointBase(prov.base, prov.protocol),
+      base: endpointBase(prov.base, effectiveProtocol(prov, want)),
       apiKey: plainKeyById(prov.id),          // ★ 1001：llmOverride 存的是"这次要用的明文"，别再落密文
       model: want,
-      protocol: prov.protocol || 'openai-completions',
+      protocol: effectiveProtocol(prov, want),
     }
     s.llmOverrideBy = 'channel'
     s.model = want
@@ -22556,248 +23280,7 @@ function handleAgentEvent(sessionId: string, event: AgentEvent, agent?: Agent, p
       /* ★1102：本跳「模型请求发起时刻」—— 思考计时的活动边界起点（以前 TTFT 整段漏计）。 */
       try { ;(session as any)._msgReqAt = Date.now(); const _tm = turnAccumulators.get(sessionId); if (_tm) (_tm as any)._rsMark = Date.now() } catch { /* 累积器未建，不影响主流程 */ }
       const msg = event.message
-      if (msg.role === 'user') {
-        const delivered = sidebarInputs.get(msg)
-        if (delivered) {
-          sidebarInputs.delete(msg)
-          if (session.mainRunning && session.sidebarTurnSource === 'notice') {
-            session.sidebarTurnSource = delivered
-            broadcastMux(sessionId, statusFrame(sessionId, { mainRunning: true }))
-          }
-        }
-        /* ★1025：注入消息与 `buildTurns` **同一判据**（`injectMergesIntoPrev`）——
-           忙时并入当前段（规则 A）、空闲到达即新段（规则 B）。
-           注入不 push session.messages（不污染轮计数/撤销），前端也不为它建节点（无假气泡/分隔条）。 */
-        if (isInjectedUserMsg(msg)) {
-          const teamBatchId = teamReturnIdentity(msg)
-          const teamBatch = teamBatchId && agent && agents.get(sessionId) === agent ? offeredTeamReturn(session, msg) : undefined
-          if (teamBatchId && !teamBatch) break
-          const injId = injectedTurnId(msg)
-          try { if (!(msg as any).id) (msg as any).id = injId } catch { /* 冻结对象也无妨，时间戳派生仍可用 */ }
-          /* ★1025：消费发起时登记的忙/闲事实，写进消息随会话落盘（历史投影不再依赖文本标记）。
-             ★1104-D：**只给"自己没有结构化身份"的注入消费** —— 这条 FIFO 是给
-             `fireBgResume` 那类"发起时只有文本、消息本身没带 `_inject`"的注入准备的。
-             插话消息（`session.steer` / `drainPendingSteers`）**自带** `_inject.kind='steer'`，
-             若也来 shift 一条，就会把队列里排着的**别人**的 meta（例如刚投递的成员回归通知）
-             贴到插话头上 ⇒ 段归属判据从 steer 变 notice ⇒ 插话被切成新的一段 = 多冒一个 AI 头像。
-             实测依据：1104 会话 be4a425f 里插话块与 AI 头像错位。 */
-          if (!(msg as any)._inject) {
-            const _meta = takeInjectMeta(sessionId)
-            if (_meta) { try { (msg as any)._inject = _meta } catch { /* 冻结：历史退到时间事实 */ } }
-          }
-          /* ★1032-TM（P92）：**注入消息必须落盘** —— 它本来就是模型上下文里的一句话，
-             段边界（"这是新的一段"）也只能靠它存在。以前这里只 `break`：段边界只活在内存
-             （`turn-open` 帧 + `sessionTurnBase`）里，刷新后历史投影看不到这条消息 ⇒
-             "成员回归应该独立成段"退化成"并进上一轮"（实测：实时分开、刷新又粘一起）。
-             与 P41 给插话补落盘是同一笔账：**只要它进了模型上下文，就必须进 messages**。
-             ⚠️ 轮计数 / 撤销 / 编辑 / 侧栏预览早就按 `isInjectedUserMsg` 跳过注入消息，
-                落盘不会污染它们（同口径见 pageHistory / deleteTurn）。 */
-          try {
-            const arr: any[] = Array.isArray(session.messages) ? session.messages : (session.messages = [] as any)
-            /* 落盘只留**注入正文**：runPromptCore 会在 prompt 前拼"[上下文] 工作目录…"这类每轮都有的行，
-               原样写进去会让历史里每段都拖着一条上下文快照（脏数据）。剥行与 `injectLabelOf` 同口径
-               （`stripInjectedLines`）——剥完为空说明这条注入本身没有正文（纯上下文），不落。 */
-            const _rawText = injectedUserText(msg)
-            const _clean = stripInjectedLines(_rawText)
-            /* ★1130 修（**实测"插话带的图变成裸 [[图片:0]] 标记"**）：注入消息的**图片段必须一起落盘** ——
-               原来这里写死 `content: [{ type:'text' }]`，把 `msg.content` 里的 image 段整段丢掉
-               （实测会话 b7387643 的插话 `inj-mweo7wxp-r9hvg6`：正常用户消息是 `text+image`，
-               这条磁盘上只有 `text`，前端只能把 `[[图片:0]]` 原样打出来）。
-               注意剥行只对**文字**做（剥的是 `[上下文] 工作目录…` 这类每轮都有的样板行），
-               图片段与文字无关，原样保留。 */
-            const _imgParts = (Array.isArray((msg as any).content) ? (msg as any).content : [])
-              .filter((c: any) => String(c?.type || '') === 'image')
-            const _noText = !_clean && _imgParts.length > 0
-            /* ★1104-D（**同一条插话被写两遍**，实测两个会话）：`session.steer` RPC 与
-               `drainPendingSteers` 都已经按 `clientMessageId` 把这条写进 messages（id=cmid，
-               带 clientMessageId，投影靠它出 `cmid` 让前端撤掉「等待插话中」行）；
-               这里再 push 一条 `inj-<ts>-<hash>` 就是**同一句话的第二份**。
-               原来的去重判据只比 `id === injId` —— 而先写那份的 id 是 cmid，
-               **两个 id 体系永远不可能相等**，所以判据形同不存在。
-               现在按**身份**判：已有同 clientMessageId 或同 injId ⇒ 已在盘上，不重复写。
-               （`makeContinueMessage` 那类系统注入没有 clientMessageId，仍走下面的新增分支。） */
-            const _cmid = String((msg as any).clientMessageId || '')
-            const _dup = arr.some((m: any) => String(m?.id || '') === String(injId)
-              || (_cmid && String((m as any)?.clientMessageId || '') === _cmid))
-            /* ★1130：只有图片、没有正文的注入（用户只发了图）也要落 —— 原来 `if (_clean && ...)`
-               会把它整条丢掉，界面上那张图凭空消失。 */
-            if ((_clean || _noText) && !_dup) {
-              arr.push({
-                id: injId, role: 'user',
-                content: [
-                  ...(_clean ? [{ type: 'text', text: _clean }] : []),
-                  ..._imgParts,
-                ],
-                timestamp: Number((msg as any).timestamp) || Date.now(),
-                expectFinal: true,
-                _inject: (msg as any)._inject,
-                /* ★1104-D：身份一起落盘 —— 投影靠 `clientMessageId` 产出块的 `cmid`
-                   （前端据此撤掉「等待插话中」、刷新后也能认出"这条已经引导过了"）。 */
-                ...(_cmid ? { clientMessageId: _cmid } : {}),
-              })
-              try { schedulePersist(sessionId) } catch { /* 落盘队列自己会重试 */ }
-            }
-          } catch (e) {
-            /* 落不进去 = 刷新后这一段会并回上一轮（用户看得见的错位）⇒ 不静默。 */
-            sessionLog(sessionId, 'warn', 'session', `[注入] 落盘失败（刷新后段边界会丢）：${String((e as any)?.message || e)}`)
-          }
-          if (teamBatch) acceptTeamReturn(sessionId, session, teamBatch)
-          const _prevMsg: any = (session.messages || [])[session.messages.length - 1]
-          if (!injectMergesIntoPrev(msg, session, Number(_prevMsg?.timestamp) || 0)) {
-            try { sessionTurnBase.set(sessionId, injId) } catch { /* ignore */ }
-            turnAccumulators.delete(sessionId)
-            /* ★1029（**结构性信号：新轮开始了**）——注入消息这条分支原来是直接 `break`，
-               **什么都不广播** ⇒ 前端在这一刻完全不知道"新的一轮开始了"，只能等下一次投影帧
-               （100ms 起的 assistant 帧 / 或任务状态帧）。这几百毫秒到几秒的窗口里：
-                 · 运行行（"正在搞"）只能挂在**上一轮**末尾 ⇒ 视觉上先出现在上一轮的复制按钮下面、随后才跳走；
-                 · 后台任务通知的 `afterTurnId` 指向这一轮，而它还不存在 ⇒ 通知被当成"未加载"隐藏（刷新才回来）。
-               这里补一条**权威的轮开始信号**：`turnId` 用 `injectedTurnId(msg)` —— **与 `buildTurns`
-               给注入轮算的值是同一个函数、同一个对象**，所以前端建出的轮与后来历史投影的轮**必然同 id**，
-               不会出现孤儿轮。只在"切新段"时发（并入上一段的注入不产生新轮）。 */
-            try {
-              /* ★1032-TM（P87）：帧里带 `kind`（与历史投影同一判据）—— 前端建轮时直接用它，
-                 不再靠 `injected:true` 布尔猜这一轮是不是注入段。 */
-              broadcastMux(sessionId, {
-                type: 'session/projection', sessionId, key: 'turn-open', seq: Date.now(),
-                value: { turnId: injId, kind: turnKindOf(msg), noticeLabel: injectLabelOf(msg), ...noticeMembersOf(session, msg), injected: true,
-                  /* ★1130：**后台任务回归/自动续跑开新段的这一刻**也要有稳定位置 ——
-                     否则前端只能建"没有位置"的轮壳，下一帧整帧退化不排序（老板实测就是在这一步看到的错位）。 */
-                  ord: turnOrdOfOpeningId(sessionId, String((msg as any)?.id || '')) },
-              } as any)
-            }catch (e) { /* 广播失败不影响注入 */ swallowedThrottled('broadcast', e, 'session/projection|' + String(sessionId)) }
-          }
-          break
-        }
-        /* ★1020dr（**实测根因**：插话后段1/工具蒸发）：插话在 pi 侧也是一条 user 消息 ⇒ 原来这句无条件
-           "新用户消息 = 新 turn ⇒ 删累加器"会把**本轮**累加器整个删掉 ⇒ 段1 正文、插话前调起的工具、
-           以及刚打的 steer 边界标记一起消失（实测：累加器 id 8c1e3aa5 → 插话后变 f8320e08，blocks 只剩段2）。
-           判据：**本轮还在跑** ⇒ 这条 user 是"同一轮里的一句话"（插话），累加器必须保留；
-           段边界由 `session.steer` 那边「封段 + push steer 标记」负责（1020dp）。
-           ⚠️ 真正的新问题不会走到这里：上一轮结束时 `agent_end` 已经删过累加器了。 */
-        if (session.status !== 'running') turnAccumulators.delete(sessionId)
-        /* ★1004 记忆召回根治：落盘只存**用户原文**（剥行首注入行）——拼注入只进出站 finalMessage
-         * （transcript/模型上下文保留拼后文本是合理的）；复制/轮次标注/侧栏预览读的是这里存的 text。
-         * ★1124y：剥离清单已收口到 `injectMarkers.mjs` 的 `TEXT_INJECT_RULES`（唯一一处）——
-         *   IM 场景块 / 定时任务前缀 / [技能:x] 之前都不在清单里，于是整段画成用户气泡（实测）。 */
-        const _rawUserText = typeof msg.content === 'string'
-          ? msg.content
-          : Array.isArray(msg.content)
-            ? (msg.content as Array<{ type: string; text?: string }>).filter(b => b.type === 'text').map(b => b.text).join('')
-            : JSON.stringify(msg.content)
-        /* 开发期自检（NIS_INJECT_ASSERT=1）：开头是【…】/[…] 却没登记剥离规则 ⇒ 这条注入迟早会露进气泡。
-           只喊、不改数据 —— 新增注入忘了登记时，日志里当刻就能看到是哪个前缀。 */
-        if (process.env.NIS_INJECT_ASSERT === '1') {
-          try {
-            const _unreg = unregisteredInjectPrefix(_rawUserText)
-            if (_unreg) console.warn(`[inject] 未登记的注入前缀「${_unreg}」（会话 ${sessionId.slice(0, 8)}）—— 落盘会画进用户气泡，请在 injectMarkers.mjs 的 TEXT_INJECT_RULES 里登记`)
-          } catch { /* 自检失败不影响落盘 */ }
-        }
-        const text = stripInjectedLines(_rawUserText)
-        /* ★1020 S3.2：优先采用前端带来的 rpcId 作**持久 id** ——
-           这样"乐观气泡(key=user:rpcId)"与"权威回显(key=user:message.id)"是同一个 key，
-           一 upsert 就合并（不必再靠"最后一条 user + 5s + 文本相等"去猜）。
-           取不到时（QQ/微信通道入站、定时任务、注入消息）回退 randomUUID，行为与原来一致。 */
-        const _rid = takePendingUserRpcId(sessionId)
-        /* ★1025：取不到 = 这条用户消息没有前端给的 id。通道入站/定时任务/注入消息本来就没有（正常）；
-           但**前端直发**一定带过 rpcId ⇒ 取不到就是异常（那次 prompt 被拒/被取消/被覆盖），必须留痕，
-           否则又是"气泡对不上却没人知道"。不猜、不静默。 */
-        if (!_rid) {
-          console.warn(`[rpcid] 用户消息落盘时没有待认领的 rpcId（会话 ${sessionId.slice(0, 8)}，文本「${String(text).slice(0, 20)}」）⇒ 用随机 id。通道/定时任务入站属正常，前端直发属异常`)
-        }
-        const id = _rid || crypto.randomUUID()
-        /* ★1020dt：**这一刻就是"本轮 turnId"的权威时刻** —— 记下来，后面建累加器时直接取。
-           （别指望之后去 messages 里找：pi 的 live messages 里 user 消息不一定带 id。） */
-        try { sessionTurnBase.set(sessionId, id) } catch { /* ignore */ }
-        /* ★1020 S3.2：把权威 id **写回 pi 的消息对象** ——
-           history/snapshot 的 messages 直接取自 pi agent 的 live messages（见 `session.rev` 的口径：
-           `agents.get(sessionId)?.state.messages` 优先），它们**本来没有 id**
-           ⇒ 前端历史路径无法建"确定性身份"（实测证据：messages 字段只有 role/content/timestamp）。
-           写回后"历史"与"实时"带的是**同一个 id**，前端的历史/实时/乐观三路才可能收敛成一条。 */
-        try { (msg as any).id = id } catch { /* 对象被冻结等情况：忽略，前端会告警而非静默 */ }
-        /**
-         * 二十一批：用户消息里的**图片块**也写进展示消息（此前只取 text）——
-         *  · 通道入站图（QQ/微信发来的图）→ PC 对话里能看到（需求"对话里要有图"）
-         *  · PC 附件图 → 刷新/换设备后同样能看到（此前只在本地乐观气泡里，刷新即丢）
-         * 落盘时 sessionAssets 会把 base64 剥离成 asset 引用（体积不变大），加载时原位还原。
-         */
-        const blocks: any[] = [{ type: 'text', text }]
-        if (Array.isArray(msg.content)) {
-          for (const b of msg.content as any[]) {
-            if (b?.type === 'image' && typeof b.data === 'string' && b.data.length >= 64) {
-              blocks.push({ type: 'image', data: b.data, mimeType: b.mimeType || 'image/png' })
-            }
-          }
-        }
-        const dshMsg: DSHMessage = {
-          id,
-          role: 'user',
-          content: blocks,
-          timestamp: Date.now(),
-          expectFinal: true,
-        }
-        session.messages.push(dshMsg)
-  /* ★1030u（#4 B 方案）：**user 消息回显**给前端 —— 这是"消息真的发出去了"的最早信号
-     （区别于"assistant 开始回复了"：400/key 错/额度不足时前者已成立、后者永不成立），
-     也是多窗口/手机端能看到"别的窗口刚发的消息"的唯一来源（此前只有 assistant 帧带 turnId 可推）。
-     ⚠️ 图片**不塞 base64**（每张几 MB 会撑爆 SSE 帧）：改走 session-asset URL（同 1-d 的 imageUrlsOf）。
-     ⚠️ 位置必须在上面**注入分支 break 之后** —— 注入消息不广播（1029 的设计，靠 turn-open 帧单独通知）。
-     ⚠️ text 为空且无图时跳过（避免空帧）。 */
-  try {
-    const _uImgs = imageUrlsOf((msg as any).content)
-    if (text || _uImgs.length) {
-      broadcastMux(sessionId, {
-        type: 'session/event',
-        sessionId,
-        event: {
-          type: 'message_added',
-          message: { id, role: 'user', content: [{ type: 'text', text }], timestamp: dshMsg.timestamp, expectFinal: true, turnId: id, ...(_uImgs.length ? { images: _uImgs } : {}) },
-        },
-      })
-    }
-  }catch (e) { /* 广播失败不影响落盘 */ swallowedThrottled('broadcast', e, 'session/event|' + String(sessionId)) }
-        // 用户消息即时落 transcript（增量落盘：进程被杀时本轮用户消息不丢）
-        try {
-          const agentLive = agentForSession(sessionId) as any
-          const live = agentLive?.state.messages
-          if (Array.isArray(live) && live.length > 0) {
-            /* ★mg2：**去掉这份全量深拷贝** —— 新会话不落盘 transcript（1032 P38 Step2），
-               拷了也没人读；用户消息已在上面 push 进 `session.messages`（唯一真值）⇒
-               只把这一个会话标脏、按会话增量落盘（原来是 `schedulePersist()` 全量脏，白扫 400 个会话）。 */
-            session.updatedAt = Date.now()
-            schedulePersist(sessionId)
-          }
-        } catch { /* ignore */ }
-        // 撤销记录按对话轮次分组：user 消息此时才入列（agent_start 时还没有），在此更新快照
-        // 轮次上下文——首条消息的轮次标注不能漏（实测 agent_start 读不到 user 会标 -）
-        /* ★1023y（HANDOFF 第七节第①步）：**轮身份随用户消息回显一起下发**。
-           前端实时新建的那一轮是乐观的（只有 clientMessageId），它不知道"这是第几轮"——
-           要等下一次 session.history 回包才被纠正，于是实时期间轮号恒为 0：
-           工具条少删除/统计、侧车（分身卡/审批卡）归不到轮。这里在回显那一刻就把
-           后端权威的 turnIndex（真实用户轮 1..N，跳过注入）与 turnId（= 消息 id = 客户端 rpcId）给出去。
-           口径与 deleteTurn / buildTurns **完全同源**：数 session.messages 里的真实 user 消息条数。 */
-        let userTurnIndex = 0
-        {
-          let userCount = 0
-          let lastUser = ''
-          let lastRealUser = ''   /* ★1004c：注入消息不劫持轮次标签（同 agent_start 分支） */
-          for (const m of session.messages) {
-            if (m.role === 'user') {
-              const blocks = Array.isArray(m.content) ? m.content as Array<{ type: string; text?: string }> : []
-              const t2 = blocks.filter(b => b.type === 'text').map(b => b.text || '').join(' ')
-              /* ★1004g：turnIndex 与 deleteTurn 同口径=跳过注入的真实 user 序号（同 agent_start 分支） */
-              if (!isInjectedUserMsg(m)) {
-                userCount++
-                if (t2.trim()) lastRealUser = t2.trim()
-              } else if (t2.trim()) lastUser = t2.trim()
-            }
-          }
-          const labelSrc = lastRealUser || lastUser
-          setSnapshotTurn(sessionId, labelSrc ? { turnId: cleanTurnLabel(labelSrc), turnIndex: userCount } : null)
-          userTurnIndex = userCount
-        }
-        /* ★1023y：turnIndex/turnId 放在**事件信封**上（不进 DSHMessage，避免污染落盘结构）。 */
-        broadcastMux(sessionId, { type: 'session/event', sessionId, event: { type: 'message_added', message: dshMsg, turnIndex: userTurnIndex, turnId: id, ord: turnOrdOfOpeningId(sessionId, id) }, expectFinal: true })
-      } else if (msg.role === 'assistant') {
+      if (msg.role === 'assistant') {
         /* ★1032（P37 **id 单源，第 1 步**）：**每一条 assistant 消息在 message_start 那一刻就要有 id**。
            原来只给"本轮第一条"打 id（建累加器时），工具往返之后的第 2、3 条 assistant 消息**没有 id**，
            投影里的块就拿不到 msgId，块身份退回"轮:类型:序号"；而某帧的来源消息一旦换成带合成 id 的那份
@@ -22983,11 +23466,272 @@ function handleAgentEvent(sessionId: string, event: AgentEvent, agent?: Agent, p
           }
         }
       }
+      /* ★1205（写文件过程态）：模型正在生成 fs_write / fs_edit 的参数时，也要推帧。
+         依据（实测过，不是推测）：底座每次 toolcall_delta 都把 partialMessage 写回 context.messages
+         （@earendil-works/pi-agent-core/dist/agent-loop.js:294-300），且边收边解析
+         （pi-ai 的 parseStreamingJson）⇒ 投影里的 argsRaw 本来就是"已经生成出来的那一段"。
+         原来这里只有 text_delta / thinking_delta 两个分支，工具参数期**一帧都不推**，
+         所以界面上必然"想完之后直接蹦出完成态"（老板实测：写文件看不到过程）。
+         范围只认写类工具（老板定的）：别的工具参数没人盯着看，白烧帧。
+         走 100ms 节流（**不加 force**）—— 参数期实测 6~13 秒，10 帧/秒足够看出在长。 */
+      /* ★1205（写文件过程态）：模型正在生成 fs_write / fs_edit 的参数时，也要推帧。
+         依据（实测过，不是推测）：底座每次 toolcall_delta 都会把半成品参数放进事件
+         （@earendil-works/pi-agent-core/dist/agent-loop.js:294-300，pi-ai 边收边解析）。
+         ⚠️ 但**不能指望 state.messages** —— 底座传给 agent 循环的是 `_state.messages.slice()`
+         （agent.js:299，浅拷贝），参数期这条消息只活在事件里，投影读 state 是拿不到的（实测：采样全程 0 帧）。
+         所以半成品参数由**累加器**持有（turn.liveTool），投影再据此补一块 running 工具块 ——
+         口径仍是"后端唯一源"，前端一个字节都不拼。 */
+      if (assistantEvent?.type === 'toolcall_start' || assistantEvent?.type === 'toolcall_delta') {
+        const _ae: any = assistantEvent
+        const _content: any[] = Array.isArray(_ae.partial?.content) ? _ae.partial.content : []
+        const _idx = typeof _ae.contentIndex === 'number' ? _ae.contentIndex : -1
+        /* 取当前正在长的那个 toolCall：优先按 contentIndex 精确命中；对不上就取最后一个 toolCall 块
+           （同样是事件里自带的事实，不推断、不补值）。 */
+        const _blk: any = (_idx >= 0 ? _content[_idx] : null)
+          || [..._content].reverse().find((c) => c?.type === 'toolCall')
+        const _nm = String(_blk?.name || '')
+        if (_nm === 'fs_write' || _nm === 'fs_edit') {
+          turn.liveTool = {
+            callId: String(_blk?.id || ''),
+            name: _nm,
+            argsRaw: (() => { try { return JSON.stringify(_blk?.arguments ?? {}) } catch { return '{}' } })(),
+            at: Date.now(),
+          }
+          pushTurnSnapshot(sessionId, turn)
+        }
+      }
       break
     }
 
     case 'message_end': {
       const msg = event.message
+      // Pi 写入 state.messages 后才发 message_end；回显只能读取已经提交的轮起点。
+      if (msg.role === 'user') {
+        const delivered = sidebarInputs.get(msg)
+        if (delivered) {
+          sidebarInputs.delete(msg)
+          if (session.mainRunning && session.sidebarTurnSource === 'notice') {
+            session.sidebarTurnSource = delivered
+            broadcastMux(sessionId, statusFrame(sessionId, { mainRunning: true }))
+          }
+        }
+        /* ★1025：注入消息与 `buildTurns` **同一判据**（`injectMergesIntoPrev`）——
+           忙时并入当前段（规则 A）、空闲到达即新段（规则 B）。
+           注入不 push session.messages（不污染轮计数/撤销），前端也不为它建节点（无假气泡/分隔条）。 */
+        if (isInjectedUserMsg(msg)) {
+          const teamBatchId = teamReturnIdentity(msg)
+          const teamBatch = teamBatchId && agent && agents.get(sessionId) === agent ? offeredTeamReturn(session, msg) : undefined
+          if (teamBatchId && !teamBatch) break
+          const injId = injectedTurnId(msg)
+          try { if (!(msg as any).id) (msg as any).id = injId } catch { /* 冻结对象也无妨，时间戳派生仍可用 */ }
+          /* ★1025：消费发起时登记的忙/闲事实，写进消息随会话落盘（历史投影不再依赖文本标记）。
+             ★1104-D：**只给"自己没有结构化身份"的注入消费** —— 这条 FIFO 是给
+             `fireBgResume` 那类"发起时只有文本、消息本身没带 `_inject`"的注入准备的。
+             插话消息（`session.steer` / `drainPendingSteers`）**自带** `_inject.kind='steer'`，
+             若也来 shift 一条，就会把队列里排着的**别人**的 meta（例如刚投递的成员回归通知）
+             贴到插话头上 ⇒ 段归属判据从 steer 变 notice ⇒ 插话被切成新的一段 = 多冒一个 AI 头像。
+             实测依据：1104 会话 be4a425f 里插话块与 AI 头像错位。 */
+          if (!(msg as any)._inject) {
+            const _meta = takeInjectMeta(sessionId)
+            if (_meta) { try { (msg as any)._inject = _meta } catch { /* 冻结：历史退到时间事实 */ } }
+          }
+          /* ★1032-TM（P92）：**注入消息必须落盘** —— 它本来就是模型上下文里的一句话，
+             段边界（"这是新的一段"）也只能靠它存在。以前这里只 `break`：段边界只活在内存
+             （`turn-open` 帧 + `sessionTurnBase`）里，刷新后历史投影看不到这条消息 ⇒
+             "成员回归应该独立成段"退化成"并进上一轮"（实测：实时分开、刷新又粘一起）。
+             与 P41 给插话补落盘是同一笔账：**只要它进了模型上下文，就必须进 messages**。
+             ⚠️ 轮计数 / 撤销 / 编辑 / 侧栏预览早就按 `isInjectedUserMsg` 跳过注入消息，
+                落盘不会污染它们（同口径见 pageHistory / deleteTurn）。 */
+          try {
+            const arr: any[] = Array.isArray(session.messages) ? session.messages : (session.messages = [] as any)
+            /* 落盘只留**注入正文**：runPromptCore 会在 prompt 前拼"[上下文] 工作目录…"这类每轮都有的行，
+               原样写进去会让历史里每段都拖着一条上下文快照（脏数据）。剥行与 `injectLabelOf` 同口径
+               （`stripInjectedLines`）——剥完为空说明这条注入本身没有正文（纯上下文），不落。 */
+            const _rawText = injectedUserText(msg)
+            const _clean = stripInjectedLines(_rawText)
+            /* ★1130 修（**实测"插话带的图变成裸 [[图片:0]] 标记"**）：注入消息的**图片段必须一起落盘** ——
+               原来这里写死 `content: [{ type:'text' }]`，把 `msg.content` 里的 image 段整段丢掉
+               （实测会话 b7387643 的插话 `inj-mweo7wxp-r9hvg6`：正常用户消息是 `text+image`，
+               这条磁盘上只有 `text`，前端只能把 `[[图片:0]]` 原样打出来）。
+               注意剥行只对**文字**做（剥的是 `[上下文] 工作目录…` 这类每轮都有的样板行），
+               图片段与文字无关，原样保留。 */
+            const _imgParts = (Array.isArray((msg as any).content) ? (msg as any).content : [])
+              .filter((c: any) => String(c?.type || '') === 'image')
+            const _noText = !_clean && _imgParts.length > 0
+            /* ★1104-D（**同一条插话被写两遍**，实测两个会话）：`session.steer` RPC 与
+               `drainPendingSteers` 都已经按 `clientMessageId` 把这条写进 messages（id=cmid，
+               带 clientMessageId，投影靠它出 `cmid` 让前端撤掉「等待插话中」行）；
+               这里再 push 一条 `inj-<ts>-<hash>` 就是**同一句话的第二份**。
+               原来的去重判据只比 `id === injId` —— 而先写那份的 id 是 cmid，
+               **两个 id 体系永远不可能相等**，所以判据形同不存在。
+               现在按**身份**判：已有同 clientMessageId 或同 injId ⇒ 已在盘上，不重复写。
+               （`makeContinueMessage` 那类系统注入没有 clientMessageId，仍走下面的新增分支。） */
+            const _cmid = String((msg as any).clientMessageId || '')
+            const _dup = arr.some((m: any) => String(m?.id || '') === String(injId)
+              || (_cmid && String((m as any)?.clientMessageId || '') === _cmid))
+            /* ★1130：只有图片、没有正文的注入（用户只发了图）也要落 —— 原来 `if (_clean && ...)`
+               会把它整条丢掉，界面上那张图凭空消失。 */
+            if ((_clean || _noText) && !_dup) {
+              arr.push({
+                id: injId, role: 'user',
+                content: [
+                  ...(_clean ? [{ type: 'text', text: _clean }] : []),
+                  ..._imgParts,
+                ],
+                timestamp: Number((msg as any).timestamp) || Date.now(),
+                expectFinal: true,
+                _inject: (msg as any)._inject,
+                /* ★1104-D：身份一起落盘 —— 投影靠 `clientMessageId` 产出块的 `cmid`
+                   （前端据此撤掉「等待插话中」、刷新后也能认出"这条已经引导过了"）。 */
+                ...(_cmid ? { clientMessageId: _cmid } : {}),
+              })
+              try { schedulePersist(sessionId) } catch { /* 落盘队列自己会重试 */ }
+            }
+          } catch (e) {
+            /* 落不进去 = 刷新后这一段会并回上一轮（用户看得见的错位）⇒ 不静默。 */
+            sessionLog(sessionId, 'warn', 'session', `[注入] 落盘失败（刷新后段边界会丢）：${String((e as any)?.message || e)}`)
+          }
+          if (teamBatch) acceptTeamReturn(sessionId, session, teamBatch)
+          const _prevMsg: any = (session.messages || [])[session.messages.length - 1]
+          if (!injectMergesIntoPrev(msg, session, Number(_prevMsg?.timestamp) || 0)) {
+            try { sessionTurnBase.set(sessionId, injId) } catch { /* ignore */ }
+            turnAccumulators.delete(sessionId)
+            /* ★1029（**结构性信号：新轮开始了**）——注入消息这条分支原来是直接 `break`，
+               **什么都不广播** ⇒ 前端在这一刻完全不知道"新的一轮开始了"，只能等下一次投影帧
+               （100ms 起的 assistant 帧 / 或任务状态帧）。这几百毫秒到几秒的窗口里：
+                 · 运行行（"正在搞"）只能挂在**上一轮**末尾 ⇒ 视觉上先出现在上一轮的复制按钮下面、随后才跳走；
+                 · 后台任务通知的 `afterTurnId` 指向这一轮，而它还不存在 ⇒ 通知被当成"未加载"隐藏（刷新才回来）。
+               这里补一条**权威的轮开始信号**：`turnId` 用 `injectedTurnId(msg)` —— **与 `buildTurns`
+               给注入轮算的值是同一个函数、同一个对象**，所以前端建出的轮与后来历史投影的轮**必然同 id**，
+               不会出现孤儿轮。只在"切新段"时发（并入上一段的注入不产生新轮）。 */
+            try {
+              /* ★1032-TM（P87）：帧里带 `kind`（与历史投影同一判据）—— 前端建轮时直接用它，
+                 不再靠 `injected:true` 布尔猜这一轮是不是注入段。 */
+              broadcastMux(sessionId, {
+                type: 'session/projection', sessionId, key: 'turn-open', seq: Date.now(),
+                value: { turnId: injId, kind: turnKindOf(msg), noticeLabel: injectLabelOf(msg), ...noticeMembersOf(session, msg), injected: true,
+                  /* ★1130：**后台任务回归/自动续跑开新段的这一刻**也要有稳定位置 ——
+                     否则前端只能建"没有位置"的轮壳，下一帧整帧退化不排序（老板实测就是在这一步看到的错位）。 */
+                  ord: turnOrdOfOpeningId(sessionId, injId) },
+              } as any)
+            }catch (e) { /* 广播失败不影响注入 */ swallowedThrottled('broadcast', e, 'session/projection|' + String(sessionId)) }
+          }
+          break
+        }
+        /* ★1020dr（**实测根因**：插话后段1/工具蒸发）：插话在 pi 侧也是一条 user 消息 ⇒ 原来这句无条件
+           "新用户消息 = 新 turn ⇒ 删累加器"会把**本轮**累加器整个删掉 ⇒ 段1 正文、插话前调起的工具、
+           以及刚打的 steer 边界标记一起消失（实测：累加器 id 8c1e3aa5 → 插话后变 f8320e08，blocks 只剩段2）。
+           判据：**本轮还在跑** ⇒ 这条 user 是"同一轮里的一句话"（插话），累加器必须保留；
+           段边界由 `session.steer` 那边「封段 + push steer 标记」负责（1020dp）。
+           ⚠️ 真正的新问题不会走到这里：上一轮结束时 `agent_end` 已经删过累加器了。 */
+        if (session.status !== 'running') turnAccumulators.delete(sessionId)
+        /* ★1004 记忆召回根治：落盘只存**用户原文**（剥行首注入行）——拼注入只进出站 finalMessage
+         * （transcript/模型上下文保留拼后文本是合理的）；复制/轮次标注/侧栏预览读的是这里存的 text。
+         * ★1124y：剥离清单已收口到 `injectMarkers.mjs` 的 `TEXT_INJECT_RULES`（唯一一处）——
+         *   IM 场景块 / 定时任务前缀 / [技能:x] 之前都不在清单里，于是整段画成用户气泡（实测）。 */
+        const _rawUserText = typeof msg.content === 'string'
+          ? msg.content
+          : Array.isArray(msg.content)
+            ? (msg.content as Array<{ type: string; text?: string }>).filter(b => b.type === 'text').map(b => b.text).join('')
+            : JSON.stringify(msg.content)
+        /* 开发期自检（NIS_INJECT_ASSERT=1）：开头是【…】/[…] 却没登记剥离规则 ⇒ 这条注入迟早会露进气泡。
+           只喊、不改数据 —— 新增注入忘了登记时，日志里当刻就能看到是哪个前缀。 */
+        if (process.env.NIS_INJECT_ASSERT === '1') {
+          try {
+            const _unreg = unregisteredInjectPrefix(_rawUserText)
+            if (_unreg) console.warn(`[inject] 未登记的注入前缀「${_unreg}」（会话 ${sessionId.slice(0, 8)}）—— 落盘会画进用户气泡，请在 injectMarkers.mjs 的 TEXT_INJECT_RULES 里登记`)
+          } catch { /* 自检失败不影响落盘 */ }
+        }
+        const text = stripInjectedLines(_rawUserText)
+        /* ★1020 S3.2：优先采用前端带来的 rpcId 作**持久 id** ——
+           这样"乐观气泡(key=user:rpcId)"与"权威回显(key=user:message.id)"是同一个 key，
+           一 upsert 就合并（不必再靠"最后一条 user + 5s + 文本相等"去猜）。
+           取不到时（QQ/微信通道入站、定时任务、注入消息）回退 randomUUID，行为与原来一致。 */
+        const _rid = takePendingUserRpcId(sessionId)
+        /* ★1025：取不到 = 这条用户消息没有前端给的 id。通道入站/定时任务/注入消息本来就没有（正常）；
+           但**前端直发**一定带过 rpcId ⇒ 取不到就是异常（那次 prompt 被拒/被取消/被覆盖），必须留痕，
+           否则又是"气泡对不上却没人知道"。不猜、不静默。 */
+        if (!_rid) {
+          console.warn(`[rpcid] 用户消息落盘时没有待认领的 rpcId（会话 ${sessionId.slice(0, 8)}，文本「${String(text).slice(0, 20)}」）⇒ 用随机 id。通道/定时任务入站属正常，前端直发属异常`)
+        }
+        const id = _rid || crypto.randomUUID()
+        /* ★1020dt：**这一刻就是"本轮 turnId"的权威时刻** —— 记下来，后面建累加器时直接取。
+           （别指望之后去 messages 里找：pi 的 live messages 里 user 消息不一定带 id。） */
+        try { sessionTurnBase.set(sessionId, id) } catch { /* ignore */ }
+        /* ★1020 S3.2：把权威 id **写回 pi 的消息对象** ——
+           history/snapshot 的 messages 直接取自 pi agent 的 live messages（见 `session.rev` 的口径：
+           `agents.get(sessionId)?.state.messages` 优先），它们**本来没有 id**
+           ⇒ 前端历史路径无法建"确定性身份"（实测证据：messages 字段只有 role/content/timestamp）。
+           写回后"历史"与"实时"带的是**同一个 id**，前端的历史/实时/乐观三路才可能收敛成一条。 */
+        try { (msg as any).id = id } catch { /* 对象被冻结等情况：忽略，前端会告警而非静默 */ }
+        /**
+         * 二十一批：用户消息里的**图片块**也写进展示消息（此前只取 text）——
+         *  · 通道入站图（QQ/微信发来的图）→ PC 对话里能看到（需求"对话里要有图"）
+         *  · PC 附件图 → 刷新/换设备后同样能看到（此前只在本地乐观气泡里，刷新即丢）
+         * 落盘时 sessionAssets 会把 base64 剥离成 asset 引用（体积不变大），加载时原位还原。
+         */
+        const blocks: any[] = [{ type: 'text', text }]
+        if (Array.isArray(msg.content)) {
+          for (const b of msg.content as any[]) {
+            if (b?.type === 'image' && typeof b.data === 'string' && b.data.length >= 64) {
+              blocks.push({ type: 'image', data: b.data, mimeType: b.mimeType || 'image/png' })
+            }
+          }
+        }
+        const dshMsg: DSHMessage = {
+          id,
+          role: 'user',
+          content: blocks,
+          timestamp: Date.now(),
+          expectFinal: true,
+        }
+        session.messages.push(dshMsg)
+        // 用户消息即时落 transcript（增量落盘：进程被杀时本轮用户消息不丢）
+        try {
+          const agentLive = agentForSession(sessionId) as any
+          const live = agentLive?.state.messages
+          if (Array.isArray(live) && live.length > 0) {
+            /* ★mg2：**去掉这份全量深拷贝** —— 新会话不落盘 transcript（1032 P38 Step2），
+               拷了也没人读；用户消息已在上面 push 进 `session.messages`（唯一真值）⇒
+               只把这一个会话标脏、按会话增量落盘（原来是 `schedulePersist()` 全量脏，白扫 400 个会话）。 */
+            session.updatedAt = Date.now()
+            schedulePersist(sessionId)
+          }
+        } catch { /* ignore */ }
+        // 撤销记录按对话轮次分组：user 消息此时才入列（agent_start 时还没有），在此更新快照
+        // 轮次上下文——首条消息的轮次标注不能漏（实测 agent_start 读不到 user 会标 -）
+        /* ★1023y（HANDOFF 第七节第①步）：**轮身份随用户消息回显一起下发**。
+           前端实时新建的那一轮是乐观的（只有 clientMessageId），它不知道"这是第几轮"——
+           要等下一次 session.history 回包才被纠正，于是实时期间轮号恒为 0：
+           工具条少删除/统计、侧车（分身卡/审批卡）归不到轮。这里在回显那一刻就把
+           后端权威的 turnIndex（真实用户轮 1..N，跳过注入）与 turnId（= 消息 id = 客户端 rpcId）给出去。
+           口径与 deleteTurn / buildTurns **完全同源**：数 session.messages 里的真实 user 消息条数。 */
+        let userTurnIndex = 0
+        {
+          let userCount = 0
+          let lastUser = ''
+          let lastRealUser = ''   /* ★1004c：注入消息不劫持轮次标签（同 agent_start 分支） */
+          for (const m of session.messages) {
+            if (m.role === 'user') {
+              const blocks = Array.isArray(m.content) ? m.content as Array<{ type: string; text?: string }> : []
+              const t2 = blocks.filter(b => b.type === 'text').map(b => b.text || '').join(' ')
+              /* ★1004g：turnIndex 与 deleteTurn 同口径=跳过注入的真实 user 序号（同 agent_start 分支） */
+              if (!isInjectedUserMsg(m)) {
+                userCount++
+                if (t2.trim()) lastRealUser = t2.trim()
+              } else if (t2.trim()) lastUser = t2.trim()
+            }
+          }
+          const labelSrc = lastRealUser || lastUser
+          setSnapshotTurn(sessionId, labelSrc ? { turnId: cleanTurnLabel(labelSrc), turnIndex: userCount } : null)
+          userTurnIndex = userCount
+        }
+        /* ★1023y：turnIndex/turnId 放在**事件信封**上（不进 DSHMessage，避免污染落盘结构）。 */
+        const images = imageUrlsOf(msg.content)
+        const echo = { ...dshMsg, content: [{ type: 'text', text }], ...(images.length ? { images } : {}) }
+        broadcastMux(sessionId, { type: 'session/event', sessionId, event: { type: 'message_added', message: echo, turnIndex: userTurnIndex, turnId: id, ord: turnOrdOfOpeningId(sessionId, id) }, expectFinal: true })
+        break
+      }
       if (msg.role !== 'assistant') {
         break
       }
@@ -23157,6 +23901,8 @@ function handleAgentEvent(sessionId: string, event: AgentEvent, agent?: Agent, p
       /* ★1035：工具开始 = 这一段思考结束（思考 → 直接调工具，中间没有正文）⇒ 结算本段。
          不结算的话，本段耗时要等到 item 入队才结算，会把工具执行时间算进"思考"里。 */
       settleReasoningSeg(turn)
+      /* ★1205：工具真的开始执行 ⇒ 半成品参数退场（真实块由下面的 sequence 产出，避免同一工具两行） */
+      delete turn.liveTool
       turn.sequence.push({ type: 'tool', blocks: group })
       /* ★1102-s8：工具开始必须**自成帧**（force=true）—— 否则 running 态被 50ms 合帧吞掉，
          前端首次看到的这一行就已经是终态（"跟着上一行同帧跳出来"的真凶）。 */
@@ -23882,7 +24628,7 @@ function handleAgentEvent(sessionId: string, event: AgentEvent, agent?: Agent, p
          只在 >0 时推：正在看这条会话的窗口不会闪角标（它那边 markRead 会把口径归零）。 */
       if (!abortedTurn && !_isMemberSession) {
         try {
-          const _unread = unreadCountOf(session)
+          const _unread = syncUnreadSummary(session)
           if (_unread > 0) broadcastGlobal({ type: 'session/projection', sessionId, key: 'unread', seq: Date.now(), value: { unread: _unread } })
           else console.warn(`[unread] 本轮收尾未读=0，不推（session=${sessionId.slice(0, 8)}，lastReadAt=${session.lastReadAt}）`)
         } catch (e) { console.warn('[unread] 推送失败:', String((e as any)?.message || e)) }
@@ -23965,6 +24711,18 @@ function handleAgentEvent(sessionId: string, event: AgentEvent, agent?: Agent, p
         } else if (settledAgent && abortedTurn) {
           /* ★1124x：自动续跑链已拆除 —— 这里原来要"暂停续跑链并把排队事件退回待办"，
              现在没有续跑队列（inbox 本身就是待办），中断无需额外处理。 */
+        }
+      } else {
+        /* ★1133（老板实测：多个成员提交完 → 本应出现成员回归通知，结果没出）：
+           结算时的投递尝试会撞上"成员这一轮还没收尾"（`sessionAgentBusy` 含成员）而被挡下，
+           挡下之后**没有任何事件**再叫它 ⇒ 简报一直等，直到主 agent 收轮/用户说话才补
+           （实测等了 112 分钟）。成员收轮本身就是链上一个明确的状态变化点：
+           让**父会话的 host** 重新走一遍投递判定 —— 判据仍由 `deliverStageReports` 自己判
+           （前台真忙就继续等），这里只是"再敲一次门"，不抢跑、不伪造空闲。 */
+        const _parentId = String((session as any)?.parentSessionId || '')
+        const _parentSession = _parentId ? sessions.peek(_parentId) : undefined
+        if (_parentSession) {
+          try { teamV2Hosts.get(_parentSession)?.scheduleDeliver() } catch { /* 投递判定失败不影响收轮 */ }
         }
       }
       /* ★mg2（方案 A）：本轮正式 messages 已落定 ⇒ 草稿使命结束，删掉（位置必须在这里，
@@ -24609,6 +25367,67 @@ const server = http.createServer(async (req, res) => {
     return
   }
 
+  /* ★预览失败态：**可达性探测**。
+     为什么必须在服务端做（不是前端偷懒）：预览 iframe 带 `sandbox="allow-scripts allow-forms allow-popups"`，
+     **没有 allow-same-origin** ⇒ 跨源且读不到 contentDocument。而浏览器对"连不上"**没有可用的信号**：
+       · `error` 事件基本不触发（实测：连接被拒时 0 次）；
+       · `load` 事件**照样触发**（实测：10ms 内就 fire —— 浏览器把错误页当文档加载完了）
+         ⇒ 拿 load 当"成功"就是假成功；
+       · 读 DOM：sandbox 无 allow-same-origin ⇒ contentDocument 为 null。
+     所以"这个地址此刻能不能连"只能在能建连接的一侧取（后端）；这与项目铁律一致（后端是唯一源，前端不推断）。
+     只判"连接 + 拿到响应头"：4xx/5xx 也算**连得上**（那是目标站点自己的页面内容，不是本单的失败态）。
+     ⚠️ 不读 body：预览要显示的正是页面本身，这里不搬运内容，也避免把大页面拉进后端内存。 */
+  if (req.method === 'GET' && url.pathname === '/api/probe-url') {
+    const raw = String(url.searchParams.get('url') || '').trim()
+    const reply = (payload: any) => {
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+      res.end(JSON.stringify(payload))
+    }
+    /* 协议门：只接受 http/https 绝对地址（与前端 utils/urlPolicy.httpWebUrl 同一口径，
+       这里是出口，必须再判一次 —— 不能让 file:/data:/javascript: 走到服务端 fetch） */
+    let target: URL
+    try {
+      target = new URL(raw)
+    } catch {
+      reply({ ok: false, kind: 'bad-url', detail: '地址不是合法 URL' })
+      return
+    }
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+      reply({ ok: false, kind: 'bad-scheme', detail: `只支持 http/https，收到 ${target.protocol}` })
+      return
+    }
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(), PROBE_URL_TIMEOUT_MS)
+    try {
+      const r = await fetch(target.href, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: ac.signal,
+        headers: { accept: 'text/html,application/xhtml+xml,*/*;q=0.8' },
+      })
+      /* 拿到响应头就算"连得上"；body 立即丢弃，不下载整页 */
+      try { await r.body?.cancel() } catch { /* 已结束/已消费：无事可做 */ }
+      reply({ ok: true, status: r.status })
+    } catch (e: any) {
+      /* AbortError：自家超时；其余从 cause.code 判类属（Node fetch 把真实原因包在 cause 里） */
+      const cause: any = e?.cause || {}
+      const code = String(cause?.code || '')
+      const msg = String(cause?.message || e?.message || e || '')
+      const aborted = e?.name === 'AbortError' || /aborted/i.test(msg)
+      const kind = aborted ? 'timeout'
+        : code === 'ECONNREFUSED' ? 'refused'
+        : code === 'ENOTFOUND' || code === 'EAI_AGAIN' ? 'dns'
+        : code === 'ECONNRESET' ? 'reset'
+        : /CERT|TLS|SSL|self.signed/i.test(code + ' ' + msg) ? 'tls'
+        : 'unknown'
+      console.warn(`[probe-url] ${target.href} 连不上：kind=${kind} code=${code || '-'} msg=${msg.slice(0, 120)}`)
+      reply({ ok: false, kind, detail: msg.slice(0, 200) })
+    } finally {
+      clearTimeout(timer)
+    }
+    return
+  }
+
   /* ★1128【头像单独走一条路】settings.get 不再携带 1.72MB 的 base64 头像（实测那会堵死事件
      循环：4 并发时 ping p50 从 2ms → 246ms）。改由这里按需取：带 v= 时浏览器可长缓存、
      支持 ETag/304。存储仍是 settings.avatar（dataURL），本路由只负责解码成二进制。
@@ -24814,8 +25633,15 @@ const server = http.createServer(async (req, res) => {
          * 带个 '">' 就能破出属性、在后端源里执行脚本（满 /api 权限）。
          * 属性上下文编码（浏览器解析属性值时会把实体解回来，合法 URL 语义不变）。 */
         const escAttr = (v: string) => String(v).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-        const dir = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/') + 1) : ''
-        const baseTag = `<base href="/api/workspace-file/${escAttr(sid)}/${escAttr(dir)}">`
+        /* ★1204（老板实测："工作区预览 HTML 碎图，浏览器打开同一个文件却正常"）：
+           base 目录原来由**请求里的 rel 字符串**切出来（`rel.includes('/')`），两处必错：
+             ① rel 是 Windows 反斜杠/绝对路径 ⇒ 切不出目录 ⇒ base 落回工作区根，相对图片全跑偏；
+             ② 主文件其实是通过"写入记录/项目根"命中的（不在会话工作区下）⇒ base 指的目录与
+                文件**真实位置**不是同一处，子资源全部 404。
+           现在：base 用**解析出来的真实绝对路径**的目录（posix 化 + encodeURI）。子资源请求带着
+           绝对目录回来，走同一条 resolveReadPath 的 isAbsolute 分支精确定位 —— 基准只有"文件在哪"。 */
+        const baseDir = path.dirname(full).replace(/\\/g, '/') + '/'
+        const baseTag = `<base href="/api/workspace-file/${escAttr(sid)}/${escAttr(encodeURI(baseDir))}">`
         const buf = injectPreviewPicker(data.toString('utf8'))
         if (/<head[^>]*>/i.test(buf)) {
           data = Buffer.from(buf.replace(/<head[^>]*>/i, m => m + baseTag), 'utf8')
@@ -24919,6 +25745,20 @@ const server = http.createServer(async (req, res) => {
   }
 
   // 打包版静态资源（GET/HEAD 非 /api 路径）：serve-from-backend（NIS_DIST_DIR 未设时整体跳过）
+  /* ★1130 品牌层：品牌包注入的供应商 logo 由**后端**统一提供。
+     装品牌包的 dev 前端自己也能给（vite 中间件），但**没装品牌包的前端**拿不到 ——
+     vite 还会对未知路径回 index.html（状态 200，看着"成功"其实是 HTML），
+     结果 <img> 加载失败、图标退化成首字母。走这里任何前端形态都拿到同一张图。 */
+  if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/brand-logo.png') {
+    const logoFile = brandLogoFile()
+    if (logoFile) {
+      res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-cache' })
+      if (req.method === 'HEAD') { res.end(); return }
+      fs.createReadStream(logoFile).pipe(res)
+      return
+    }
+  }
+
   if ((req.method === 'GET' || req.method === 'HEAD') && !url.pathname.startsWith('/api/') && NIS_DIST_DIR) {
     if (serveDistFile(url.pathname, res, req.method === 'HEAD')) return
   }
@@ -25061,6 +25901,14 @@ async function handleRpc(res: ServerResponse, body: ClientRequest): Promise<void
         ` | 事件循环最大延迟 ${_probeMark.eldMax}ms` +
         ` | 同时进行 ${_probeMark.inflight} 个` +
         (inflightOthers.length ? `（其他：${[...new Set(inflightOthers)].slice(0, 6).join(',')}）` : ''))
+      /* ★1133（老板实测：需求单面板"正在读取工单…"→ 30s 超时，事后**查不到任何后端耗时证据**）：
+         `console.warn` 只进 stdout，安装版根本拿不到那份日志 ⇒ 现场等于没有证据。
+         这里同时落一条到会话日志（带 sessionId），下次"点了没反应"能直接对上时间与事件循环延迟。
+         只记事实，不改任何行为 —— 观测缺失是缺陷，补观测不是兜底。 */
+      try {
+        const _sid = String((payload as any)?.sessionId || '')
+        if (_sid) sessionLog(_sid, _cost > 5000 ? 'warn' : 'info', 'lifecycle', `[slow-rpc] ${method} ${_cost.toFixed(0)}ms｜事件循环最大延迟 ${_probeMark.eldMax}ms｜同时进行 ${_probeMark.inflight} 个`)
+      } catch { /* 观测失败不影响响应 */ }
     }
     const frame: ServerResponse_Frame = { type: 'server-response', rpcId, result: { ok: true, value } }
     /* ★0927 P2-6 加固：调用方中途断开（页面刷新/关标签/MCP 会话断）→ 不再写响应。
@@ -25803,10 +26651,30 @@ async function promptMainAgent(sessionId: string, session: SessionView, agent: A
     }
   }
   let payload: AgentMessage[] | undefined
-  if (teamAttempt || merged.length) {
+  /* ★1205：**带图的消息也要走拆段路径** —— 原来只有团队回归/合并批次才建 payload，
+     普通单聊走 `agent.prompt(text, images)`，拆段根本没执行（实测：落盘仍是"一段文字+图"、标记还在）。 */
+  if (teamAttempt || merged.length || (images && images.length)) {
     const first = teamAttempt
       ? (teamAttempt.message = offerTeamReturn(teamAttempt.batch, false, text))
-      : { role: 'user' as const, content: [{ type: 'text' as const, text }, ...(images || [])], timestamp: Date.now() }
+      : (() => {
+          /* ★1205（阶段2 · 核心）：把正文按图片标记拆成**多段 content** —— 图片落在它原本的位置上
+             （`[text, image, text…]`），模型从此看不到任何排版标记（也就不会学舌）。
+             没有标记的消息拆出来只有一段 text，行为与改造前逐字一致。 */
+          const segs = splitImageMarkerSegments(text)
+          const content: any[] = []
+          const _used = new Set<number>()
+          for (const s of segs) {
+            if (s.type === 'text') { if (s.text) content.push({ type: 'text' as const, text: s.text }) }
+            else { const im = images?.[s.index]; if (im) { content.push(im); _used.add(s.index) } }
+          }
+          /* ★1205 修（老板实测"一张消息里两个图发出去就没了"）：**正文里没有位置标记的附件**必须照旧附在末尾。
+             拆段之前这里是 `{text, ...images}` —— 所有附件都会被带上；拆段后只取"标记指到的"，
+             没标记的（拖入/粘贴后没插位置标记、便签文件混排时序号错位）就被**静默丢掉**了。
+             这里补齐：没被标记用到的图片按原顺序追加，行为与改造前一致。 */
+          ;(images || []).forEach((im, i) => { if (!_used.has(i)) content.push(im) })
+          if (!content.length) content.push({ type: 'text' as const, text })
+          return { role: 'user' as const, content, timestamp: Date.now() }
+        })()
     payload = [first, ...merged.map(attempt => attempt.message!)]
   }
   const start = { source }
@@ -26062,11 +26930,11 @@ export async function runPromptCore(sessionId: string, p: Record<string, unknown
     session.llmOverride = {
       providerId: prov.id,
       providerName: prov.name,
-      base: endpointBase(prov.base, prov.protocol),
+      base: endpointBase(prov.base, effectiveProtocol(prov, m.model_id)),
       apiKey: plainKeyById(prov.id),        // ★ 1001：取明文；写密文进 override = 后续每轮发请求都 401
       model: m.model_id,
-      // 0910：协议随供应商走——会话级模型覆盖不能丢协议，否则换模型后原生协议供应商退回 openai 格式（400）
-      protocol: prov.protocol || 'openai-completions',
+      // 0910/★1203：协议按**这个模型**算——会话级模型覆盖不能丢协议，且模型级可能覆盖供应商级
+      protocol: effectiveProtocol(prov, m.model_id),
     }
     // 二十一批：标记来源=用户手选 → 通道配置的模型同步不许覆盖它
     session.llmOverrideBy = 'user'
@@ -26105,6 +26973,10 @@ export async function runPromptCore(sessionId: string, p: Record<string, unknown
 
   // 技能标记：前端 skill 标签随消息发送 → 简短引导
   let finalMessage = message
+  /* ⚠️ ★1205 回退：这里**不能**把 `[[图片:N]]` 换成 `[图N]` —— 实测证明 `finalMessage` 就是
+     **落盘 + 投影**用的那一份（气泡里直接显示成 `[图1]`）。要换只能换"发给模型的那一份"，
+     而底座 `agent.prompt(text, images)` 只有一份文本 ⇒ 在当前架构下**没有干净的分叉点**。
+     所以标记转换改到「系统提示说明」那条路（见 INSTALL 提示里的图片标记说明）。 */
   /* ★1124y：本轮情境（IM 场景块等）放在**最前**（与它原来"拼进 message 最前面"的位置一致）——
      只进 finalMessage，落盘仍是用户原话。 */
   if (modelContext) finalMessage = modelContext + finalMessage
@@ -26170,28 +27042,9 @@ export async function runPromptCore(sessionId: string, p: Record<string, unknown
        复用为零、新会话首轮全价）。同一前缀 [上下文]，前端 stripModeHint / 后端 stripInjectedLines
        已覆盖，不新增剥离规则。工作目录在同一会话内恒定 ⇒ 这只是每轮多 ~35 token 的新增，
        换来的是"整条前缀头可跨会话复用"。 */
-    const _wdHead = String(session?.workDir || '').trim()
-      ? `工作目录：${String(session?.workDir).trim()}（产出与下载默认放这里；用相对路径时按它解析）。`
-      : ''
-    if (_cw > 0 || _wdHead) {
-      const _nComp = Array.isArray((session as any)?.contextSummaries) ? (session as any).contextSummaries.length : 0
-      const _usedDesc = _cu > 0
-        ? `约 ${Math.round((_cu / _cw) * 1000) / 10}%（约 ${Math.round(_cu / 1000)}K / 窗口 ${Math.round(_cw / 1000)}K token）`
-        : `很小（尚未统计；窗口 ${Math.round(_cw / 1000)}K token）`
-      const _usedLine = _cw > 0
-        ? `当前占用${_usedDesc}`
-          + (_nComp > 0 ? `；本会话已压缩过 ${_nComp} 次，更早的消息已折成摘要（要看原文用 fs_read 读存档）` : '')
-          + '。占用不高时**不必**提醒"上下文快满"、也**不必**劝开新窗口；占用 >80% 时请主动收敛（少读大文件、少贴长内容、少复述）。'
-        : '占用尚未统计（本模型窗口未知）。占用不高时**不必**提醒"上下文快满"、也**不必**劝开新窗口；占用 >80% 时请主动收敛（少读大文件、少贴长内容、少复述）。'
-      /* ★A2b：本条自己的体量预警 —— 并进这条**已有的** [上下文] 行（不新造 [上下文预警] 前缀：
-         backend stripInjectedLines 与前端 stripModeHint 已认 [上下文]，两端都不必再加剥离规则 = 不会漏剥到气泡里）。 */
-      const _preWarnTail = _ctxPre && _ctxPre.level !== 'ok'
-        ? '；⚠️ 本条消息约 ' + Math.round(_ctxPre.incoming / 1000) + 'K token，加进来约占 ' + _ctxPre.pct.toFixed(1)
-          + '%（窗口 ' + Math.round(_ctxPre.win / 1000) + 'K，已超 ' + CTX_PRE_WARN_PCT + '%）：本轮请**先收敛**——别整篇复述、别一次读大文件，优先增量处理。'
-        : ''
-      finalMessage = `[上下文] ${_wdHead}${_usedLine}${_preWarnTail}\n` + finalMessage
-
-    }
+    /* ★1205（老板定案）：**[上下文] 注入整块取消** —— 不再往模型消息里拼"工作目录 / 占用率 / 快满提醒"。
+       原来的 `_wdHead + _usedLine + _preWarnTail` 三段全部删除（老板：直接去掉注入，不给模型发上下文了）。
+       下面这段 `if` 已整个移除；`_cw/_cu/_ctxPre` 的取值仍供状态面板/压缩判定使用，不受影响。 */
   } catch { /* 占用行生成失败不影响发消息 */ }
 
   /* ★0930 自动召回：随消息附一行相关记忆/知识（前端 [记忆召回] 行剥离不显示；详见 buildMemoryRecall）。
@@ -26707,7 +27560,7 @@ async function runExternalTurn(sessionId: string, prompt: string, sidebarSource:
      * + 未读推送 + 标题生成，原来整段被跳过（合成 agent_end 只进 SSE，不走 handleAgentEvent 关账） */
     try { closeOutExternalDelivery(sessionId, finalText) } catch (e) { console.error('[external] 回推关账失败:', e) }
     try {
-      const _unread = unreadCountOf(session)
+      const _unread = syncUnreadSummary(session)
       if (_unread > 0) broadcastGlobal({ type: 'session/projection', sessionId, key: 'unread', seq: Date.now(), value: { unread: _unread } })
     } catch (e) { console.warn('[unread] 推送失败:', String((e as any)?.message || e)) }
     if (!session.titleManual && !session.titleGenerated) void generateSessionTitle(sessionId)
@@ -26890,7 +27743,7 @@ async function runExternalTurnAcp(sessionId: string, prompt: string, sidebarSour
     /* 关账（同 runExternalTurn）：回推 FIFO/媒体/IM 投递 + 未读推送 + 标题生成 + 状态复位 + 队列续发 */
     try { closeOutExternalDelivery(sessionId, finalText) } catch (e) { console.error('[external] 回推关账失败:', e) }
     try {
-      const _unread = unreadCountOf(session)
+      const _unread = syncUnreadSummary(session)
       if (_unread > 0) broadcastGlobal({ type: 'session/projection', sessionId, key: 'unread', seq: Date.now(), value: { unread: _unread } })
     } catch (e) { console.warn('[unread] 推送失败:', String((e as any)?.message || e)) }
     if (!session.titleManual && !session.titleGenerated) void generateSessionTitle(sessionId)
@@ -26928,6 +27781,28 @@ function unreadCountOfMsgs(msgs: any[], lastReadAt: number): number {
 /** ★1027c：会话侧封装（正文未驻留时由访问器补载）。列表路径一律读 `_summary`，不走这里。 */
 function unreadCountOf(s: any): number {
   return unreadCountOfMsgs(Array.isArray(s?.messages) ? s.messages : [], Number(s?.lastReadAt) || 0)
+}
+
+/** ★1204（老板实测"历史会话突然冒出一个未读"）：未读只能有**一个来源**。
+ *
+ *  病：未读有两处算法——`session.list` 读 `_summary.unread`（索引里的缓存），
+ *  而"按需载入正文"的路径（8070）用 `unreadCountOfMsgs` 现算。
+ *  `markRead` 会同步缓存（31246），但**新回复产生时的三处 agent_end 只推投影帧、没写缓存** ⇒
+ *  缓存说 0、现算说 1 ⇒ 平时显示 0，某次重新载入/重建索引就"突然冒出一个未读"。
+ *
+ *  口径：`session.messages` 是事实，`_summary.unread` 只是它的派生缓存。
+ *  **任何"产生了新回复"或"已读推进"之后，都必须走这里把缓存刷成实时值**（幂等，变了才落盘）。
+ */
+function syncUnreadSummary(session: any): number {
+  const n = unreadCountOf(session)
+  try {
+    const sum = session && session._summary
+    if (sum && typeof sum === 'object' && Number(sum.unread) !== n) {
+      sum.unread = n
+      schedulePersist()
+    }
+  } catch { /* 缓存同步失败不影响返回值 */ }
+  return n
 }
 
 /* ★0927 P1-4：列表用「最后一条消息」摘要（侧栏预览）。
@@ -27217,6 +28092,11 @@ async function dispatchMethod(method: string, payload: unknown): Promise<unknown
   const p = payload as Record<string, unknown>
   const sessionId = p?.sessionId as string | undefined
 
+  /* ★1130 品牌层：品牌包扩展接管 `brand.*` 命名空间。
+     主线里没有任何品牌业务逻辑 —— 没加载品牌包时这些方法根本不存在（brandRpc 会明确报错）。
+     放在 switch 之前，是为了让品牌方法永远不落进下面那个巨大的 switch。 */
+  if (method.startsWith('brand.')) return await brandRpc(method, payload)
+
   switch (method) {
     case 'host.describe': {
       const cfg = currentLlmConfig()
@@ -27395,13 +28275,23 @@ async function dispatchMethod(method: string, payload: unknown): Promise<unknown
       const items = page.items.map(row => {
         const attempt = row.attempt
         if (!attempt) return row
-        const turn = attempt.artifact ? host.reportTurn(attempt.memberId, attempt.artifact) : undefined
+        /* ★1133（老板："需求单按钮以及内容非常不稳定，可能后端设计就有问题" —— 说对了）：
+           原来这里对**每一单**调 `host.reportTurn()`，而它内部是 `sessions.get(childId)` ——
+           骨架会话会被**同步升级成整份正文**（读盘 + JSON.parse 十几 MB），一页 20 单 × 几个成员
+           ⇒ 这个 RPC 又慢又堵事件循环，前端表现就是「正在读取工单…」→ 30s 超时。
+           而它换来的只是两个**装饰字段**：段号 + 模型名。
+           · 段号在会话元数据里（骨架就有）⇒ 用 `peek()`（明确不升级正文）拿；
+           · 模型名属于报告正文，列表不读 —— 拿不到就不显示，不为装饰字段付读盘代价。
+           真正需要报告正文的地方（点开详情 / 复验）仍走 `reportTurn`，那里本来就该读。 */
+        const artifact = String(attempt.artifact || '')
+        const childId = /^member-turn(-v2)?:/.test(artifact) ? String(artifact.split(':')[1] || '') : ''
+        const child = childId ? sessions.peek(childId) : undefined
         const name = team ? memberName(team, attempt.memberId) : attempt.memberId
-        const model = turn?.reply.model
+        const model = (child as any)?.lastModel || undefined
         /* ★1128e（找茬 A3）：段号是**后端事实**（换段机制每单都在用），删它属于减法过度 ——
            多段成员在面板上就分不出「同一个人的第 1 段和第 2 段」。
            名字仍是单一形状（`memberName()` 自带 `#N`），段号单独一个字段，前端负责显示成「· 段2」。 */
-        const segment = turn?.child.memberSessionSeq
+        const segment = (child as any)?.memberSessionSeq
         /* ★1128k（老板："验收单要写清交付的是什么"）：交付清单直接从账本读（唯一来源），前端只渲染。
            读坏了就让它抛 —— 不在这里 catch 成空数组冒充"没交付"。 */
         /* ★1129（真机：产物点开 ENOENT）：账本只记相对路径（那是交付事实），
@@ -27431,7 +28321,7 @@ async function dispatchMethod(method: string, payload: unknown): Promise<unknown
            过了还是被什么挡住。两者都直接来自后端，前端**不自己推断**"为什么队列停了"。 */
         startBlocked: host.startBlocked(),
         /* ★1124：待核中断单的沙箱清单（默认不合并，用户看清单再勾）—— 与 recoveryAttemptIds 同一时点下发给前端。 */
-        ...(beforeId === null && host.recoveryPending ? { recoverySandbox: host.pendingRecoverySandbox() } : {}),
+        ...(beforeId === null && host.recoveryPending ? { recoverySandbox: await host.pendingRecoverySandbox() } : {}),
         lastDrain: host.lastDrain(),
         ...page, items, ...(beforeId === null ? { sourceMessageIds: host.ledger.sourceMessageIds(), recoveryAttemptIds: host.recoveryPending ? host.ledger.pendingRecoveryAttempts() : [] } : {}), memberActivity: readMemberActivity(session) }
     }
@@ -27953,10 +28843,34 @@ async function dispatchMethod(method: string, payload: unknown): Promise<unknown
            · **没图的消息返回原引用**（零拷贝）；转不出的保留原 base64（宁多传几 MB 也不丢图）。 */
       const messagesWithAssetUrls = (arr: any[]): any[] => {
         if (!Array.isArray(arr) || !arr.length) return arr
+        /* ★1151b（老板："回归卡那一行是空的"）：回归卡的 `_inject.report` 是**结算那一刻写死**的，
+           之后新增的 `spend`（本轮结算）对旧卡永远不存在 ⇒ 旧卡那一格空着。
+           在 history 投影出口按当前账本补一次（数据仍只来自账本 attributableUsage，前端照旧只渲染）。
+           只在真的有回归卡消息时算一次聚合，不增加常规历史的开销。 */
+        const spendByRequest = (() => {
+          if (!arr.some((m: any) => !!teamReturnIdentity(m))) return null
+          try {
+            const host: any = (session as any)?.teamId ? teamV2HostFor(session) : undefined
+            return host?.ledger?.attributableUsage?.()?.byRequest || null
+          } catch { return null }
+        })()
         return arr.map((m: any) => {
           /* ★1130：【待验收】这类内部通知也要在投影里清正文（判据在 teamReturnPublicMessage 里），
              所以这里不再只对 team_return 调用。 */
           const pub: any = teamReturnPublicMessage(m)
+          if (spendByRequest && teamReturnIdentity(m) && Array.isArray(pub?._inject?.report?.members)) {
+            pub._inject = {
+              ...pub._inject,
+              report: {
+                ...pub._inject.report,
+                members: pub._inject.report.members.map((x: any) => {
+                  const u = spendByRequest[String(Number(x?.requestId))]
+                  if (!u) return x
+                  return { ...x, spend: { calls: u.calls, withReceipt: u.withReceipt, total: u.input + u.output, input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite } }
+                }),
+              },
+            }
+          }
           if (!Array.isArray(pub?.content)) return pub
           if (!pub.content.some((c: any) => c?.type === 'image')) return pub
           const content = pub.content.map((c: any) => {
@@ -28095,7 +29009,12 @@ async function dispatchMethod(method: string, payload: unknown): Promise<unknown
               }
               /* ★1030r-fix：用户附图随 prompt 下发（两种内存/磁盘形态都认，见 `imageUrlsOf` 注释）。 */
               const _imgs = imageUrlsOf(m.content)
-              cur = { turnId: String(m.id || `u:${i}`), from: i, to: i + 1, ord: _turnOrdAt.get(i) || 0, prompt: { text: stripInjectedLines(txt), time: Number(m.timestamp) || 0, id: String(m.id || ''), ...(_imgs.length ? { images: _imgs } : {}) }, blocks: [], model: '', kind: _kind, injected: false, turnIndex: userTurnNoAt.get(i) || 0 }
+              /* ★1205-阶段2：新消息落盘已是多段结构 ⇒ `text` 从这里**还原**成带标记的串（老渲染零改动），
+                 同时把 segments 一起给出去（新渲染用）。老消息没有多段结构 ⇒ 仍按原文的标记切。 */
+              const _segsC = contentToSegments(m.content)
+              const _ptxt = _segsC ? segsToMarkedText(_segsC) : stripInjectedLines(txt)
+              const _psegs = _segsC || splitImageMarkerSegments(_ptxt)
+              cur = { turnId: String(m.id || `u:${i}`), from: i, to: i + 1, ord: _turnOrdAt.get(i) || 0, prompt: { text: _ptxt, time: Number(m.timestamp) || 0, id: String(m.id || ''), ...(_imgs.length ? { images: _imgs } : {}), ...(_psegs.some(s => s.type === 'image') ? { segments: _psegs } : {}) }, blocks: [], model: '', kind: _kind, injected: false, turnIndex: userTurnNoAt.get(i) || 0 }
               /* ★1022ai：这条 user 消息是**插话注入**的 ⇒ 打标，前端据此渲染「↳ 已引导」 */
               if (_steerSet.size && _steerSet.has(String(m.id || ''))) cur.steer = true
               out.push(cur)
@@ -28363,6 +29282,19 @@ async function dispatchMethod(method: string, payload: unknown): Promise<unknown
         }
       }
       if (_userRid) pushPendingUserRpcId(sessionId, _userRid)
+      /* ★1205（结构性修）：**编辑重发 = 截断 + 起新轮，在同一次请求里完成**。
+         以前前端先发 session.deleteTurn、再发 session.prompt —— 两个请求中间有窗口：
+         删成功了但发送失败 ⇒ 原消息已经没了（实测：只剩一条红色失败条，内容回不来）。
+         现在截断由后端在这一条请求里做：截断校验不过就抛错、历史一字不动；
+         校验过了才开始这一轮（语义与「从这条重来」完全一致）。
+         ⚠️ 幂等检查（上面 promptDupReason）必须在截断**之前** —— 同一 rpcId 重投时不能再切一次。 */
+      const _editTurn = Number((p as any)?.editTurnIndex)
+      if (Number.isInteger(_editTurn) && _editTurn >= 1) {
+        const _plan = planTurnCut(sessionId, _editTurn, { includeUser: true, deleteAfter: true })
+        const _removed = applyTurnCut(sessionId, _plan, _editTurn, true)
+        sessionLog(sessionId, 'info', 'lifecycle', '编辑重发：先截断第 #' + _editTurn + ' 轮及之后（移除 ' + _removed + ' 条），再起新一轮')
+      }
+
       // 0909⑦：队列自动续发统一挂在 agent_end 的 waitForIdle 回调（唯一触发点，防双 flush 竞态）；
       // 手动发送路径不再重复 flush——flush 那条自己结束时同样会经 agent_end→waitForIdle 链式续发。
       /* ══ ★f3（修正 x3 挂错入口）+ ★f4（需求回退通知）：成员私聊的**状态收尾**挂在这里 ══
@@ -28576,11 +29508,22 @@ async function dispatchMethod(method: string, payload: unknown): Promise<unknown
         const _mid = _ov?.model || currentLlmConfig().model
         if (!resolveModelCaps(_pid, _mid).vision) throw new Error(`模型「${_mid}」不支持图片输入，请移除图片后重试`)
       }
-      const content: any[] = [{ type: 'text', text }]
+      /* ★1205（与主路径同口径）：插话的正文也按图片标记**拆成多段** —— 图落在原位置，标记不进模型。
+         （原来这里是"一段 text + 尾巴一排图"，标记会原样喂给模型，和主路径改造前是同一个毛病。） */
+      const _attsImg: any[] = []
       for (const a of atts) {
         const mm = /^data:(.+?);base64,(.+)$/.exec(String(a?.dataUrl || ''))
-        if (mm) content.push({ type: 'image', data: mm[2], mimeType: mm[1] })
+        if (mm) _attsImg.push({ type: 'image', data: mm[2], mimeType: mm[1] })
       }
+      const content: any[] = []
+      const _usedS = new Set<number>()
+      for (const sg of splitImageMarkerSegments(text)) {
+        if (sg.type === 'text') { if (sg.text) content.push({ type: 'text', text: sg.text }) }
+        else { const im = _attsImg[sg.index]; if (im) { content.push(im); _usedS.add(sg.index) } }
+      }
+      /* ★1205 同主路径：没被标记用到的附件照旧附在末尾（否则插话带图会静默丢图） */
+      _attsImg.forEach((im, i) => { if (!_usedS.has(i)) content.push(im) })
+      if (!content.length) content.push({ type: 'text', text })
       /* ★1027（**插话**）：只写 `_inject.kind='steer'` 作为**识别标记**，**不设 `merge`** ——
          归属由 `injectMergesIntoPrev` 里的 `kind==='steer' ⇒ 恒属本轮` 决定（语义，不看时序）。
          实测依据（老大 1026x 数据）：插话消息在 transcript 里的下标是 **5**，夹在
@@ -30103,121 +31046,12 @@ async function dispatchMethod(method: string, payload: unknown): Promise<unknown
      *  session.messages（DSH 展示兜底）+ turnMetas（该轮统计）+ fileHistory 的 turnIndex 重编号。 */
     case 'session.deleteTurn': {
       if (!sessionId) throw new Error('sessionId required')
-      const ds = sessions.get(sessionId)
-      if (!ds) throw new Error('session not found')
-      /* ★1104-O（**"主 agent 没在回复，成员在工作，却删不了消息"**）：
-         判据原来用 `ds.status === 'running'` —— 那是**混算**（成员/分身还在跑也算 running），
-         而删一轮历史与成员跑不跑完全无关（成员在自己的会话里，不读这一轮的投影）。
-         只有"主 agent 这一轮真的在说话"才必须拦住。 */
-      if (ds.mainRunning === true || sessionAgentBusy(sessionId)) throw new Error('AI 正在回复中，请先停止再删除')
       const turnIndex = Number(p?.turnIndex)
-      if (!Number.isInteger(turnIndex) || turnIndex < 1) throw new Error('turnIndex 非法（应为 ≥1 的整数）')
       const includeUser = p?.includeUser !== false
-      // 取 pi 格式 transcript：实时 agent 状态优先（下一轮真正喂模型的数组），回退持久化快照
-      const dsAgent = agents.get(sessionId) as any
-      const live: any[] | undefined = dsAgent?.state.messages
-      const tr: any[] = Array.isArray(live) && live.length > 0 ? live : (Array.isArray(ds.transcript) ? ds.transcript : [])
-      if (tr.length === 0) throw new Error('该会话没有可删除的消息')
-      // 定位第 turnIndex 条真实 user 消息（跳过注入指令——它不是用户轮，不入轮次计数；★1003 4.73 统一口径）
-      const userIdx: number[] = []
-      for (let i = 0; i < tr.length; i++) {
-        const m = tr[i]
-        if (isInjectedUserMsg(m)) continue
-        if (m?.role !== 'user') continue
-        userIdx.push(i)
-      }
-      if (userIdx.length < turnIndex) throw new Error(`轮次越界：当前只有 ${userIdx.length} 轮`)
-      const start = userIdx[turnIndex - 1]
-      /* ★1020ak（实测"编辑重发一条，下面那两轮还在，而且可能还进了上下文"）：
-         编辑重发的语义是**从这里重新开始** —— 后续轮次是基于"旧内容的回答"展开的，必须一并作废
-         （否则上下文会变成"新问题 + 旧后续"，逻辑错乱且确实会喂给模型）。
-         传 `deleteAfter: true` ⇒ 截断到本轮末尾（等价于"回滚到这一轮之前"）。
-         默认仍为 false（只删该轮），保留"单删某轮"的既有语义。 */
-      const deleteAfter = p?.deleteAfter === true
-      const end = deleteAfter ? tr.length : (turnIndex < userIdx.length ? userIdx[turnIndex] : tr.length)  // 下一轮 user 起（或到末尾）
-      const cutFrom = includeUser ? start : start + 1
-      const removedCount = end - cutFrom
-      if (removedCount <= 0) throw new Error('该轮没有可删除的 AI 回复')
-      // 安全断言：切割区间内 assistant 的全部 toolCall 必须都能在区间内找到对应 toolResult，
-      // 且区间内的 toolResult 也必须能在区间内找到对应 toolCall——否则删完会出现"孤儿 tool_call/
-      // 孤儿 tool_result"，下一轮请求被网关 400 拒（与压缩同款硬约束）。
-      // 反向检查专治"插话切进工具调用中间"的形态：assistant[call X] → user(插话) → toolResult[X]，
-      // 按轮切割会把 toolResult 划进新区间而 call 留在旧区间。
-      {
-        const seg = tr.slice(cutFrom, end)
-        const callIds = new Set<string>()
-        const resultIds = new Set<string>()
-        const outerCallIds = new Set<string>()
-        const outerResultIds = new Set<string>()
-        const scan = (m: any, calls: Set<string>, results: Set<string>) => {
-          if (Array.isArray(m?.content)) for (const c of m.content) {
-            if ((c?.type === 'toolCall' || c?.type === 'tool_use') && c.id) calls.add(String(c.id))
-            if (c?.type === 'tool_result' && c.toolUseId) results.add(String(c.toolUseId))
-          }
-          if (m?.role === 'toolResult' && m.toolCallId) results.add(String(m.toolCallId))
-        }
-        for (const m of seg) scan(m, callIds, resultIds)
-        for (let i = 0; i < tr.length; i++) { if (i >= cutFrom && i < end) continue; scan(tr[i], outerCallIds, outerResultIds) }
-        for (const id of callIds) if (!resultIds.has(id) && outerResultIds.has(id)) throw new Error('该轮与相邻轮次交织（工具调用结果被插话隔开），暂不能删除')
-        for (const id of resultIds) if (!callIds.has(id) && outerCallIds.has(id)) throw new Error('该轮与相邻轮次交织（工具调用结果被插话隔开），暂不能删除')
-      }
-      const next = [...tr.slice(0, cutFrom), ...tr.slice(end)]
-      // ① 实时 agent 状态 = 下一轮真正喂模型的数组（重建整体，避免 feed 混入旧数组）
-      if (Array.isArray(live) && live.length > 0) { try { dsAgent.state.messages = next.map((m: any) => m) } catch { /* read-only 时忽略 */ } }
-      // ② 持久化快照
-      /* ★ 0924（反馈"编辑发送会卡一会儿"）：原来这里 `JSON.parse(JSON.stringify(next))` 是
-         **对整个 transcript 做深拷贝** —— 几千条消息 + 图片 dataURL 时一次拷贝就是好几 MB，
-         这正是删轮/编辑发送卡顿的主因之一。消息对象在本流程里只读，浅拷贝数组已足够（结构共享）。 */
-      ds.transcript = next.slice()
-      // ③ DSH 累积消息（session.history 无 transcript 时的兜底展示；同口径删）
-      if (Array.isArray(ds.messages)) {
-        /* ★ 0924（反馈"编辑后发出去还是两条"·真凶）：
-           这里原来只认 `role === 'user'`，**没跳过注入类 user 消息**（【自动续跑】等），
-           而上面 ① 的 transcript 口径是**跳过注入**的 —— 两处口径不一致 ⇒ turnIndex 错位 ⇒
-           **删掉了别的轮、被编辑的那条原文留在历史里**，再叠加重新发送的新消息，用户就看到两条。
-           实测数据：会话里 58/59、67/72、72/73 成对出现（前 60 字相同、长度略不同 = 原文 + 编辑后版本）。
-           现在与 ① 完全同口径（同样跳过注入前缀）。 */
-        const dshUserIdx: number[] = []
-        for (let i = 0; i < ds.messages.length; i++) {
-          const m: any = ds.messages[i]
-          /* ★1003 修复 4.73：与 transcript 侧同用 isInjectedUserMsg（原来只跳【自动续跑，
-           * 【后台任务通知/【后台任务回访】照样计轮 ⇒ 两套口径轮数不一致 ⇒ 删错轮/编辑后出两条） */
-          if (isInjectedUserMsg(m)) continue
-          if (m?.role !== 'user') continue
-          dshUserIdx.push(i)
-        }
-        if (dshUserIdx.length >= turnIndex) {
-          const dStart = dshUserIdx[turnIndex - 1]
-          const dEnd = turnIndex < dshUserIdx.length ? dshUserIdx[turnIndex] : ds.messages.length
-          const dFrom = includeUser ? dStart : dStart + 1
-          const removedDsh = ds.messages.slice(dFrom, dEnd)
-          ds.messages.splice(dFrom, dEnd - dFrom)
-          /* ★ 0924：删轮必须留痕 —— "编辑后还是两条"这类问题，靠这三组数字一眼判断：
-             是两套口径（transcript / DSH 消息）轮数不一致导致的错位，还是压根没删到。 */
-          sessionLog(sessionId, 'info', 'llm', `删轮留痕：turnIndex=${turnIndex}｜transcript 真实用户轮=${userIdx.length}（删 ${removedCount} 条，区间 ${cutFrom}~${end}）｜DSH 用户轮=${dshUserIdx.length}（删 DSH ${removedDsh.length} 条）｜includeUser=${includeUser}`)
-          // 该轮 turnMetas 一并移除（ts 锚点匹配被删 assistant 消息）
-          if (Array.isArray(ds.turnMetas) && removedDsh.length) {
-            const tsSet = new Set(removedDsh.map((m: any) => Number(m.timestamp)).filter(Boolean))
-            ds.turnMetas = ds.turnMetas.filter((t: any) => !tsSet.has(Number(t.ts)))
-          }
-        }
-      }
-      // ④ fileHistory 轮次号重编号：删掉第 N 轮后，后面的轮次序号整体 -1（撤销面板轮号不串位）
-      //    被删轮的文件变更不动（文件已落盘，撤销面板仍可回退它们），只把 turnIndex > N 的减 1
-      if (ds.workDir) {
-        try {
-          const changes = listChanges(ds.workDir)
-          let touched = false
-          for (const ch of changes) {
-            if (typeof ch.turnIndex === 'number' && ch.turnIndex > turnIndex) { ch.turnIndex -= 1; touched = true }
-          }
-          if (touched) saveChanges(ds.workDir, changes)
-        } catch { /* 历史文件缺失不影响删除 */ }
-      }
-      ds.updatedAt = Date.now()
-      schedulePersist()
-      sessionLog(sessionId, 'info', 'lifecycle', `删除轮次 #${turnIndex}（${includeUser ? '含用户消息' : '仅 AI 回复'}，移除 ${removedCount} 条）`)
-      return { ok: true, removed: removedCount, includeUser, turnIndex }
+      const plan = planTurnCut(sessionId, turnIndex, { includeUser, deleteAfter: p?.deleteAfter === true })
+      const removed = applyTurnCut(sessionId, plan, turnIndex, includeUser)
+      sessionLog(sessionId, 'info', 'lifecycle', '删除轮次 #' + turnIndex + '（' + (includeUser ? '含用户消息' : '仅 AI 回复') + '，移除 ' + removed + ' 条）')
+      return { ok: true, removed, includeUser, turnIndex }
     }
 
     // ── 全局设置（data/settings.json；前端与 AI 共用） ──
@@ -30733,7 +31567,12 @@ const allowed = [
          resolveWorkdirPath 的工作区越界拦截会拒掉它 —— reveal 只是打开资源管理器（无内容面），
          绝对路径直接用；相对路径仍走工作区解析（越界拦截保留）。 */
       const rawPath = String(p?.path || '')
-      let target = path.isAbsolute(rawPath) ? path.normalize(rawPath) : resolveWorkdirPath(session, rawPath)
+      /* ★1131：先把入参归一（相对路径按"谁写的"解析）。目标**真的不在**时不再只报"路径不存在"了事：
+         打开**最近的真实上级目录**（入口不断掉，人自己能接着找），并在答复里如实说明找过哪些位置。 */
+      const res = resolvePreviewPath(session, rawPath)
+      const missing = res.exists ? null : artifactMissing(session, rawPath, res)
+      let target = missing ? missing.dir : res.abs
+      if (missing && !target) throw new Error(missing.message)
       /* 目录常以分隔符结尾（正文里的链接尤其常见）：explorer 拿到 `…\sub dir\` 会把 `\"` 当成转义引号，
          和 /select 那条是同一类引号问题 —— 实测退化成打开「文档」。尾部「\」在 Windows 路径语义上去掉等价，
          盘符根（C:\）原样保留。 */
@@ -30761,7 +31600,9 @@ const allowed = [
           resolve()
         })
       })
-      return { ok: true, path: target }
+      return missing
+        ? { ok: true, path: target, targetMissing: true, input: rawPath, tried: missing.tried, message: missing.message }
+        : { ok: true, path: target }
     }
 
     case 'fs.openInBrowser': {
@@ -30779,7 +31620,10 @@ const allowed = [
       if (!sessionId) throw new Error('sessionId required')
       const session = sessions.get(sessionId)
       if (!session) throw new Error('session not found')
-      const target = resolveReadPath(session, p?.path)   // ★1016 s1：只读/预览放开到允许根
+      const res = resolvePreviewPath(session, p?.path)   // ★1016 s1：只读/预览放开到允许根
+      /* ★1131：文件真不在 ⇒ explorer 只会开出"文档"这种无关窗口；如实返回结构化失败（含找过的路径） */
+      if (!res.exists) return artifactMissing(session, p?.path, res)
+      const target = res.abs
       await new Promise<void>((resolve) => {
         // 0906 加固补漏：cmd /c start 的字符串解析层可被含 & " 的文件名注入命令；
         // explorer.exe 直传路径无解析层（参数注入封死），默认程序关联行为一致
@@ -30793,7 +31637,10 @@ const allowed = [
       if (!sessionId) throw new Error('sessionId required')
       const session = sessions.get(sessionId)
       if (!session) throw new Error('session not found')
-      const target = resolveReadPath(session, p?.path)   // ★1016 s1：只读/预览放开到允许根
+      /* ★1131：先按"谁写的"把入参归一（相对路径不再一律当会话工作区相对），再读 */
+      const res = resolvePreviewPath(session, p?.path)   // ★1016 s1：只读/预览放开到允许根
+      if (!res.exists) return artifactMissing(session, p?.path, res)
+      const target = res.abs
       const encoding = p?.encoding === 'base64' ? 'base64' : 'utf8'
       if (encoding === 'base64') {
         const raw = await fs.promises.readFile(target)
@@ -30810,12 +31657,14 @@ const allowed = [
       if (!sessionId) throw new Error('sessionId required')
       const session = sessions.get(sessionId)
       if (!session) throw new Error('session not found')
-      const target = resolveReadPath(session, p?.path)   // ★1016 s1：只读/预览放开到允许根
+      const res = resolvePreviewPath(session, p?.path)   // ★1016 s1：只读/预览放开到允许根
+      if (!res.exists) return artifactMissing(session, p?.path, res)
       try {
-        const st = await fs.promises.stat(target)
-        return { ok: true, path: target, mtimeMs: st.mtimeMs, size: st.size }
+        const st = await fs.promises.stat(res.abs)
+        return { ok: true, path: res.abs, mtimeMs: st.mtimeMs, size: st.size }
       } catch {
-        return { ok: false, path: target }
+        /* 轮询的既有契约：刚被删掉就是 ok:false（下一拍拿到的是 artifact-missing 的原因） */
+        return { ok: false, path: res.abs }
       }
     }
 
@@ -32910,6 +33759,9 @@ const allowed = [
             completionParam: m.completionParam,
             // 0910：思考挡位声明（原始值）+ 解析后的可用挡（前端下拉直接消费，与后端发送钳位同源）
             efforts: m.efforts,
+            /* ★1203：**模型级协议**（空串 = 跟随供应商）。模型编辑面板的协议下拉据此回显；
+               发送侧读的是 effectiveProtocol()，两处口径一致（这里只是把落库值原样带出去）。 */
+            protocol: m.protocol || '',
             effortsResolved: resolveModelEfforts(p.id, m.id),
             // 0907 A+B：能力真相源快照（前端本轮不消费，UI 接入徽标/闸门提示时直接用，避免再造一套推断）
             caps: resolveModelCaps(p.id, m.id),
@@ -33025,6 +33877,32 @@ const allowed = [
       if (protocol && !valid.includes(protocol)) throw new Error(`不支持的协议：${protocol}`)
       setProviderProtocol(pid, (protocol || undefined) as any)
       return { ok: true, protocol: protocol || 'openai-completions' }
+    }
+
+    /* ★1203：设/清**单个模型**的协议覆盖。protocol 传空串 = 回到"跟随供应商"。
+       为什么单独开一个方法而不是塞进 providers.setModels：setModels 是"整表替换"，
+       前端改一个模型的下拉不该重写整张模型表（会连带丢 enabled/其它字段，且与并发刷新打架）。 */
+    case 'providers.setModelProtocol': {
+      const pid = p?.providerId ?? p?.provider as string | undefined
+      const mid = String(p?.modelId || '').trim()
+      const protocol = String(p?.protocol || '').trim()
+      if (!pid) throw new Error('providerId required')
+      if (!mid) throw new Error('modelId required')
+      const valid = ['openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai']
+      if (protocol && !valid.includes(protocol)) throw new Error(`不支持的协议：${protocol}`)
+      setModelProtocol(pid, mid, (protocol || undefined) as any)
+      return { ok: true, providerId: pid, modelId: mid, protocol: protocol || '' }
+    }
+
+    /* ★1203：写「分组 → key」表（品牌包专用）。一个账号多个分组 = 多把 key，
+       每组 key 只能看到自己组的模型（实测）；模型带了 group 字段后，调用时按组挑 key。
+       keys 是 { 分组名: 明文key }，落盘强制加密（setProviderGroupKeys 内部 DPAPI）。 */
+    case 'providers.setGroupKeys': {
+      const pid = p?.providerId ?? p?.provider as string | undefined
+      if (!pid) throw new Error('providerId required')
+      const keys = (p?.keys && typeof p.keys === 'object') ? p.keys : {}
+      setProviderGroupKeys(pid, keys)
+      return { ok: true, providerId: pid, groups: Object.keys(keys) }
     }
 
     case 'providers.toggle': {
@@ -33177,14 +34055,41 @@ const allowed = [
           sid = raw        // 这个会话没工作区 → 退化成只看它自己（不是"全看"）
         }
       }
-      else if (raw) sid = raw
+      /* ★1133（老板："画廊里选择对话里面没显示成员截图或者生成的内容"）：
+         团队会话的截图/生成图是**成员子会话**产生的（成员在自己的会话里跑工具），
+         只按主会话 id 过滤必然一张都看不到。"这个对话"的正确口径 = 主会话 **+ 它的直接子会话**
+         （团队成员 / 分身）—— 这是一条结构事实（`parentSessionId`），不是猜。
+         没有子会话的普通会话保持原来的单会话过滤（行为不变）。 */
+      else if (raw) {
+        const withChildren = new Set<string>([raw])
+        for (const [id, s] of sessions) {
+          if (String((s as any)?.parentSessionId || '') === raw) withChildren.add(id)
+        }
+        if (withChildren.size > 1) ids = withChildren
+        else sid = raw
+      }
 
       const kindRaw = typeof p?.kind === 'string' ? p.kind : ''
       const kind = kindRaw === 'image' || kindRaw === 'screenshot' || kindRaw === 'video' ? kindRaw : undefined
       const trash = p?.trash === true
       const limit = Number(p?.limit) || 200
+      /* ★1134（老板："刚好现在有几张图碎了"）：**地址与"文件在不在"都由后端算好下发**。
+         原来前端拿 `shotRef + sessionId` 自己拼 workspace-file 地址 —— 索引里有这一条、
+         文件却被删/工作区换过时，前端只会得到一个 404 的 img src（浏览器裂图，整格塌掉）。
+         这里按"该条目所属会话"解析真实路径并 stat 一次：在 = 给可用地址；不在 = `missing: true`，
+         前端据此画明确的占位（不裂、不塌）。只读，不 hydrate 会话（peek）。 */
+      const listed = listGallery({ sessionId: sid, sessionIds: ids, kind, limit, trash })
+      const withUrl = listed.map(e => {
+        const s = sessions.peek(e.sessionId)
+        if (!s) return { ...e, missing: true }
+        try {
+          const full = resolveReadPath(s as any, e.shotRef)
+          if (!fs.existsSync(full)) return { ...e, missing: true }
+          return { ...e, url: `/api/workspace-file?sessionId=${encodeURIComponent(e.sessionId)}&path=${encodeURIComponent(e.shotRef)}` }
+        } catch { return { ...e, missing: true } }
+      })
       return {
-        entries: listGallery({ sessionId: sid, sessionIds: ids, kind, limit, trash }),
+        entries: withUrl,
         total: galleryCount(sid, undefined, false, ids),
         counts: {
           image: galleryCount(sid, 'image', false, ids),
@@ -34093,23 +34998,75 @@ function resolveWorkdirPath(session: { workDir?: string; id?: string }, input: u
   return full
 }
 
-/** ★1016 s1：**只读/预览**用的路径解析 —— 允许多「允许根」内任意路径（工作区外也能读/预览）。
- *  写 / 删 / 改名 / 撤销恢复一律仍走 resolveWorkdirPath（严格限会话工作区，本次未放开）。
- *  允许根 = 会话工作区 + settings.json 的 allowedReadRoots（没配则用 readRoots.ts 的默认根）。
- *  ★1015i 的「本会话写过的绝对路径」放行保留为兜底（AI 交付到根外时仍能点开）。 */
-function resolveReadPath(session: { workDir?: string; id?: string }, input: unknown, extraRoots: string[] = []): string {
+/** ★1131（团队任务 #9）：预览/打开类 RPC 的**入参归一**（唯一处）。
+ *
+ *  病（真机）：成员产出胶囊点「预览」→
+ *    `ENOENT: no such file or directory, open 'C:\…\NisData\chat_20260923_160351\frontend\__produced-hover-harness.html'`
+ *  真因：那个文件是成员在**它自己的 attempt 工作树**（`<项目根>/.nis-attempts/<attemptId>`）里用
+ *  相对路径写的，而这里一律把相对路径当成"**会话工作区**相对"去拼 ⇒ 拼进聊天数据目录
+ *  （既不存在、也不是产物所在地）。基准拿错，不是文件丢了。
+ *
+ *  口径：相对路径的含义由**谁写的**决定 ⇒ 候选基准只从事实里取，顺序
+ *  「后端写入记录 → 会话工作目录 → 账本里各单工作区 → 账本里各项目根」，
+ *  选中判据是**真的存在**；一个都不存在就把按顺序试过的路径原样交回（tried），
+ *  由上层如实告诉用户"产物不在预期位置 + 找过哪些位置"，不弹 ENOENT 原文、不猜一个碰巧能用的位置。
+ *  ⚠️ 允许根（readRoots）仍是硬边界：本函数只改"相对路径往哪拼"，不放宽"能读哪里"，写权限一字未动。 */
+function resolvePreviewPath(session: { workDir?: string; id?: string }, input: unknown, extraRoots: string[] = []): ProducedResolution {
   const raw = typeof input === 'string' ? input.trim() : ''
   if (!raw) throw new Error('path required')
   const workdir = session.workDir ?? process.cwd()
-  const full = path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(workdir, raw)
-  if (isReadablePath(full, workdir, extraRoots)) return full
-  if (session.id && wasWrittenBySession(session.id, full)) return full   // ★1015i 兜底：本会话写过
-  /* ★1130（老板拍板 a 方案：文件卡片用**后端给的位置**）：相对路径在工作区/允许根里指不到时，
-     不回前端猜、也不换目录，而是问后端自己的写入记录 —— "本会话把这个相对路径实际写到了哪个绝对路径"。
-     唯一命中才认（writtenPathForRelative 多命中返回 null）；都没有就照旧如实报错。 */
-  const recorded = writtenPathForRelative(session.id, raw)
-  if (recorded) return recorded
-  throw new Error(readRootsDenyMessage(raw, workdir))
+  /* 团队事实：这条会话的账本声明过哪些项目根 / 哪些单工作区根。非团队会话没有这条事实 ⇒ 空数组
+     （`teamV2HostFor` 只在账本文件真实存在时才返回 host，不替任何会话伪造团队身份）。 */
+  const view = session.id ? sessions.peek(session.id) : undefined
+  /* ★1204（老板实测：对话里出现过的文件点开报"产物不在预期位置"）：
+     原来判据是 `view.teamId && !view.parentSessionId` —— **成员/分身子会话一条都拿不到账本基准**
+     （它们 parentSessionId 非空），于是成员交付的文件只能按"聊天数据目录"去拼，永远找不到。
+     成员会话属于哪个团队是**确定的事实**（父会话的 teamId），照父会话取账本，不猜。 */
+  const _parentView = view?.parentSessionId ? sessions.peek(String(view.parentSessionId)) : undefined
+  const _teamView: any = view?.teamId ? view : (_parentView?.teamId ? _parentView : undefined)
+  const host = _teamView && !_teamView.parentSessionId ? teamV2HostFor(_teamView) : undefined
+  const bases: ProducedBases = {
+    workDir: workdir,
+    /* ★1130 既有口径：后端自己的写入记录 —— 唯一命中才是"这个相对路径实际落到哪"的确凿答案 */
+    record: session.id ? (writtenPathForRelative(session.id, raw) ?? undefined) : undefined,
+    /* ★1204（老板）：历史变更记录反查 —— **落盘**的事实，重启仍在；跨盘写过的文件（工作区在 C:、
+       项目在 D:）也记在这里。内存写入记录丢了以后，就是靠它把文件找回来。 */
+    historyPath: session.id ? (changePathForRelative(workdir, raw, session.id) ?? undefined) : undefined,
+    attemptWorkspaces: host ? host.ledger.workspaceRoots() : [],
+    projectRoots: host ? host.ledger.roots() : [],
+  }
+  const res = resolveProducedPath(raw, bases, (abs) => fs.existsSync(abs))
+  /* 越界拦截（只读侧口径不变）：归一出来的位置必须落在允许根内，或确属本会话写过 */
+  if (res.exists && !isReadablePath(res.abs, workdir, extraRoots) && !wasWrittenBySession(session.id, res.abs)) {
+    throw new Error(readRootsDenyMessage(raw, workdir))
+  }
+  return res
+}
+
+/** 目标真不在时的统一结构化答复（说清"不在预期位置" + 找过的路径 + 可打开的上级目录） */
+function artifactMissing(session: { workDir?: string; id?: string }, input: unknown, res: ProducedResolution) {
+  const raw = typeof input === 'string' ? input : ''
+  const dir = nearestExistingDir(res.abs, (d) => {
+    const st = fs.statSync(d, { throwIfNoEntry: false })
+    return !!st && st.isDirectory()
+  })
+  return {
+    ok: false as const,
+    code: 'artifact-missing' as const,
+    input: raw,
+    tried: res.tried,
+    dir,
+    message: missingArtifactText(raw, res, dir),
+  }
+}
+
+/** ★1016 s1：**只读/预览**用的路径解析 —— 允许多「允许根」内任意路径（工作区外也能读/预览）。
+ *  写 / 删 / 改名 / 撤销恢复一律仍走 resolveWorkdirPath（严格限会话工作区，本次未放开）。
+ *  允许根 = 会话工作区 + settings.json 的 allowedReadRoots（没配则用 readRoots.ts 的默认根）。
+ *  ★1015i 的「本会话写过的绝对路径」放行保留为兜底（AI 交付到根外时仍能点开）。
+ *  ★1131：函数体已并入 resolvePreviewPath（相对路径按"谁写的"归一后仍要过允许根）。 */
+function resolveReadPath(session: { workDir?: string; id?: string }, input: unknown, extraRoots: string[] = []): string {
+  return resolvePreviewPath(session, input, extraRoots).abs
 }
 
 // ── 知识库附件本地存储（0911：attachment.upload/get/delete RPC 的后端支撑） ──
@@ -34943,10 +35900,10 @@ getSkills().catch(() => { /* 目录缺失/加载失败=无技能，不拦启动 
       s.llmOverride = {
         providerId: prov.id,
         providerName: prov.name || prov.id,
-        base: endpointBase(prov.base, prov.protocol),
+        base: endpointBase(prov.base, effectiveProtocol(prov, cfg.model)),
         apiKey: plainKeyById(prov.id),          // ★ 1001：取明文（定时任务发请求同样不能带密文）
         model: cfg.model,
-        protocol: prov.protocol || 'openai-completions',
+        protocol: effectiveProtocol(prov, cfg.model),
         // F轮：全局模型任务同时带上全局推理强度（cfgs.effort 已按模型钳过）
         effort: cfg.effort ?? null,
       }
@@ -34974,10 +35931,10 @@ getSkills().catch(() => { /* 目录缺失/加载失败=无技能，不拦启动 
     s.llmOverride = {
       providerId: prov.id,
       providerName: prov.name || prov.id,
-      base: endpointBase(prov.base, prov.protocol),
+      base: endpointBase(prov.base, effectiveProtocol(prov, mid)),
       apiKey: plainKeyById(prov.id),          // ★ 1001：取明文
       model: mid,
-      protocol: prov.protocol || 'openai-completions',
+      protocol: effectiveProtocol(prov, mid),
       // F轮：自选模型也可带推理强度（任务级 effort，按该模型钳位；空 = 跟随模型默认）
       effort: clampEffort(pid, mid, task?.modelEffort ?? null),
     }

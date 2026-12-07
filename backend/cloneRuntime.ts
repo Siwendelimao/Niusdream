@@ -219,11 +219,17 @@ async function runOnce(ctx: CloneContext, callId: string, slot: number, task: st
 export function buildCloneTools(ctx: CloneContext): AgentTool<any>[] {
   return [{
     name: 'spawn_clone', label: '派出分身',
-    description: `在当前用户轮内并行执行 1~${MAX_CLONES} 个互相独立的只读子任务。不是团队成员派活。工具会等全部分身结束，把每个分身的真实状态（完成/失败及原因）一次返回；主 agent 随后在同一轮汇总，不收轮、不发回归通知。每次调用对每个子任务**只执行一次**：失败的如实返回，工具不会自动重派。需要重派时，主 agent 收到结果后自己再发一次新的工具调用，可以只派失败的那一个（新调用=新 callId/新 runId，可区分）。分身不能改文件或跑命令，任务单须写清目标、边界、证据要求。模型层的瞬时重试（限流/断连）由传输层负责，与本工具无关。`,
-    parameters: Type.Object({ tasks: Type.Array(Type.Object({ task: Type.String({ description: '目标、边界与证据要求' }) }), { minItems: 1, maxItems: MAX_CLONES }) }),
+    description: `在当前用户轮内并行执行 2~${MAX_CLONES} 个互相独立的只读子任务。不是团队成员派活。
+★规矩（老板 1204 定，**硬性、工具会拒**）：**一次至少 2 个**。派 1 个分身不如自己动手（主 agent 本来就能读文件），所以要么一次派 2~3 件并行，要么这件事自己干。
+★**一个 task = 一件事**：N 件互不依赖的事就传 N 个 task；严禁把多件事塞进同一个 task。重派失败项同理 —— 只有一件就自己读，攒够两件再派，别为了"派"而派。
+工具会等全部分身结束，把每个分身的真实状态（完成/失败及原因）一次返回；主 agent 随后在同一轮汇总，不收轮、不发回归通知。每次调用对每个子任务**只执行一次**：失败的如实返回，工具不会自动重派。需要重派时，主 agent 收到结果后自己再发一次新的工具调用（新调用=新 callId/新 runId，可区分）。分身不能改文件或跑命令，任务单须写清目标、边界、证据要求。模型层的瞬时重试（限流/断连）由传输层负责，与本工具无关。`,
+    parameters: Type.Object({ tasks: Type.Array(Type.Object({ task: Type.String({ description: '目标、边界与证据要求（一件事）' }) }), { minItems: 2, maxItems: MAX_CLONES }) }),
     async execute(callId, params: { tasks: Array<{ task: string }> }, signal) {
       const tasks: Array<{ task: string }> = params.tasks
-      if (!tasks.length || tasks.length > MAX_CLONES || tasks.some(t => !t.task.trim())) throw new Error(`分身必须是 1~${MAX_CLONES} 个非空只读任务`)
+      /* ★1204（老板拍板）：派 1 个分身不如自己动手 —— 数量下限是 2，不是 1。
+         这是**定义**（工具能力边界），不是兜底：一件事就不该走分身。 */
+      if (tasks.length < 2) throw new Error('分身至少要派 2 个：只有一件独立任务就自己动手（主 agent 本来就能读），多件事请拆成多个 task 并行派，不要把多件事塞进一个 task')
+      if (tasks.length > MAX_CLONES || tasks.some(t => !t.task.trim())) throw new Error(`分身必须是 2~${MAX_CLONES} 个非空只读任务`)
       signal?.throwIfAborted()
       const used = slots.get(ctx.sessionId) || new Set<number>()
       const free = Array.from({ length: MAX_CLONES }, (_, i) => i + 1).filter(n => !used.has(n))

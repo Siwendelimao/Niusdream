@@ -27,12 +27,12 @@ function repoFixture() {
   return root
 }
 
-test('交付时"目标已存在且内容一致"不算冲突（成员绕过工作树写了项目根）', () => {
+test('交付时"目标已存在且内容一致"不算冲突（成员绕过工作树写了项目根）', async () => {
   const root = repoFixture()
   const dir = join(root, '.nis-attempts', '1')
   const body = '# 演示\n成员把同样内容写了两处\n'
   try {
-    const init = createAttemptWorktree({ root, dir })
+    const init = await createAttemptWorktree({ root, dir })
     assert.equal(init.kind, 'worktree', JSON.stringify(init))
     /* 成员在工作树里写一份 */
     fs.mkdirSync(join(dir, 'docs'), { recursive: true })
@@ -41,32 +41,32 @@ test('交付时"目标已存在且内容一致"不算冲突（成员绕过工作
     fs.mkdirSync(join(root, 'docs'), { recursive: true })
     fs.writeFileSync(join(root, 'docs', 'dup.md'), body)
 
-    const out = deliverWorktree({ dir, root })
+    const out = await deliverWorktree({ dir, root })
     assert.equal(out.ok, true, JSON.stringify(out))
     assert.deepEqual(out.files, ['docs/dup.md'], '交付清单要包含这个文件（产物确实在项目根）')
     assert.equal(fs.readFileSync(join(root, 'docs', 'dup.md'), 'utf8'), body, '主工作区内容不变')
   } finally {
-    try { removeAttemptWorktree({ root, dir }) } catch { /* ignore */ }
+    try { await removeAttemptWorktree({ root, dir }) } catch { /* ignore */ }
     rmSync(root, { recursive: true, force: true })
   }
 })
 
-test('内容不一致仍然是真冲突：交付失败、主工作区一个字节都不动', () => {
+test('内容不一致仍然是真冲突：交付失败、主工作区一个字节都不动', async () => {
   const root = repoFixture()
   const dir = join(root, '.nis-attempts', '2')
   try {
-    const init = createAttemptWorktree({ root, dir })
+    const init = await createAttemptWorktree({ root, dir })
     assert.equal(init.kind, 'worktree', JSON.stringify(init))
     fs.mkdirSync(join(dir, 'docs'), { recursive: true })
     fs.writeFileSync(join(dir, 'docs', 'clash.md'), '工作树版本\n')
     fs.mkdirSync(join(root, 'docs'), { recursive: true })
     fs.writeFileSync(join(root, 'docs', 'clash.md'), '项目根版本\n')
 
-    const out = deliverWorktree({ dir, root })
+    const out = await deliverWorktree({ dir, root })
     assert.equal(out.ok, false, JSON.stringify(out))
     assert.equal(fs.readFileSync(join(root, 'docs', 'clash.md'), 'utf8'), '项目根版本\n', '冲突时主工作区不许被改')
   } finally {
-    try { removeAttemptWorktree({ root, dir }) } catch { /* ignore */ }
+    try { await removeAttemptWorktree({ root, dir }) } catch { /* ignore */ }
     rmSync(root, { recursive: true, force: true })
   }
 })

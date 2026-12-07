@@ -14,7 +14,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { buildResponsesRequest, parseResponsesReply } from './responsesProtocol.ts'
 import { loadJsonOrBackup, writeJsonAtomic } from './jsonStore.ts'
-import { DPAPI_PREFIX, decryptDpapiBatch, decryptDpapiBatchAsync, decryptKey, decryptWithPassphrase, encryptDpapi, encryptWithPassphrase, isEncrypted, keyHint, passphraseWeak } from './secretbox.ts'
+import { DPAPI_PREFIX, decryptDpapiBatch, decryptDpapiBatchAsync, decryptKey, decryptWithPassphrase, encryptDpapi, encryptDpapiBatch, encryptWithPassphrase, isEncrypted, keyHint, passphraseWeak } from './secretbox.ts'
 
 /** ★ 0930 内存解密缓存 —— **这不是可选优化，是必须**：
  *  解密要 spawn 一次 PowerShell（实测 0.3~0.5s），而 currentLlmConfig 是**每次 LLM 调用都走**的热路径。
@@ -63,11 +63,44 @@ export function plainKeyById(providerId: string): string {
   return plainKey(p)
 }
 
-/** 写入用：明文 → DPAPI 密文；已是密文则原样透传（前端回传自己那份密文时不重复加密）。 */
+/** ★1203：**按模型取 key** —— 模型有 group 且供应商配了该组 key 就用它，否则回落供应商自己的 key。
+ *  为什么要有：平台的分组是隔离的（实测 unify 每组 key 只能看到自己组的模型），
+ *  一个账号多组就有多把 key；把多组模型汇总到同一个供应商后，必须按模型所属分组挑 key，
+ *  否则用 ccmax 的 key 去调 default 组的生图模型会直接失败。
+ *  ⚠️ 解密沿用 plainKey 的缓存链路；伪 id 带上分组，保证不同组的明文互不覆盖。 */
+export function plainModelKeyById(providerId: string, modelId?: string): string {
+  const p = getState().providers.find(x => x.id === providerId)
+  if (!p) throw new Error(`供应商「${providerId}」不存在，无法取密钥`)
+  if (modelId && p.groupKeys) {
+    const m = (p.models || []).find(x => x.id === modelId)
+    const g = String((m as any)?.group || '')
+    const enc = g ? String(p.groupKeys[g] || '') : ''
+    if (enc) return plainKey({ ...p, id: `${p.id}#${g}`, apiKey: enc })
+  }
+  return plainKey(p)
+}
+
+/** 写入用：明文 → DPAPI 密文；已是密文则原样透传（前端回传自己那份密文时不重复加密）。
+ *  ★1207（实测 `[eventloop] 主线程被堵 11765ms` 就发生在选模型那一下）：
+ *  DPAPI 加密走 spawnSync PowerShell，每次 0.3~0.5 秒**同步阻塞主线程**；
+ *  而 `setProviderGroupKeys` 一次要处理 8 个分组的 key，每轮同步都调用 ⇒ 十几次串起来就是十几秒，
+ *  期间所有 RPC 一起排队（用户看到的就是"点个模型要等十来秒、界面像卡死"）。
+ *  这里按**明文**缓存密文：同一个 key 只加密一次，之后复用（进程内存，重启后首次会重算）。 */
+const _sealedCache = new Map<string, string>()
 function sealedKey(plain: string): string {
   const s = String(plain || '')
-  return isEncrypted(s) ? s : (s ? encryptDpapi(s) : '')
+  if (!s) return ''
+  if (isEncrypted(s)) return s
+  const hit = _sealedCache.get(s)
+  if (hit) return hit
+  const enc = encryptDpapi(s)
+  if (_sealedCache.size > 400) _sealedCache.clear()   // 防止长期运行无限增长
+  _sealedCache.set(s, enc)
+  return enc
 }
+
+/** 协议四选一 —— **供应商级和模型级共用同一套取值**（同一个适配器开关，不发明第二套词）。 */
+export type LlmProtocol = 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai'
 
 export interface ProviderModel {
   id: string
@@ -99,6 +132,15 @@ export interface ProviderModel {
    *  缺省（undefined）= 未声明，走 resolveModelEfforts 的兜底推导；[]= 明确"不支持思考"。
    *  用户在 ✎ 编辑面板勾选落库=权威，发送时按此钳位（越界取最近可用挡），前端下拉只列这些挡。 ── */
   efforts?: string[]
+  /** ── ★1203：**模型所属分组**（品牌包场景）。平台的分组绑在 token 上，一个分组一把 key；
+   *  unify 一个供应商里汇总了多个分组的模型时，靠这个字段知道该用哪把 key（见 plainModelKeyById）。
+   *  留空 = 用供应商自己的 apiKey（老数据、老行为逐字不变）。 ── */
+  group?: string
+  /** ── ★1203：**模型级协议**（协议覆盖）。留空 = 跟随供应商的 protocol ⇒ 老数据、老行为逐字不变。
+   *  存在理由：同一个账号/网关下不同模型要走不同协议（实测场景：Unify 一个 key 里
+   *  claude 走 /v1/messages、gemini 走 /v1beta/models/…:generateContent、其余走 /responses）。
+   *  ⚠️ 读取一律走 `effectiveProtocol(provider, modelId)`，**不要**直接读 p.protocol —— 否则这里的值被忽略。── */
+  protocol?: LlmProtocol
 }
 
 interface ProviderConfig {
@@ -109,13 +151,19 @@ interface ProviderConfig {
   apiKey?: string
   /** ★ 0930：key 的可识别片段（sk-***7h）。apiKey 已是密文，界面靠它告诉用户"这家配过哪把 key"。 */
   keyHint?: string
+  /** ── ★1203：**分组 → 该组的 key（密文）**。品牌包场景专用：
+   *  平台的分组是隔离的（实测每组 key 只能看到自己组的模型），一个账号有多个分组就有多把 key。
+   *  unify 把多组模型汇总进来后，靠 ProviderModel.group + 这张表给每个模型配对应那把 key。
+   *  落盘同样是 `enc:v1:dpapi:…` 密文，读一律走 plainModelKeyById，**不要直接读它发请求**。 ── */
+  groupKeys?: Record<string, string>
   models: ProviderModel[]
   logo?: string
   /** D2 供应商级网络代理（http/https，如 http://127.0.0.1:7890）；空=直连。仅影响该供应商的 LLM 请求 */
   proxyUrl?: string
   /** 0910 协议扩展：请求走哪套适配器。缺省 openai-completions（全站旧行为零变化）。
-   *  anthropic-messages / google-generative-ai 用 pi-ai 自带适配器直连官方原生协议。 */
-  protocol?: 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai'
+   *  anthropic-messages / google-generative-ai 用 pi-ai 自带适配器直连官方原生协议。
+   *  ★1203：这是**供应商级默认值**；单个模型可以用 ProviderModel.protocol 覆盖它。 */
+  protocol?: LlmProtocol
 }
 
 interface ProviderState {
@@ -580,23 +628,44 @@ export function endpointBase(base: string, protocol?: ProviderConfig['protocol']
   const proto = protocol || 'openai-completions'
   // Anthropic：SDK 自己拼 /v1/messages ⇒ 版本段必须剥掉
   if (proto === 'anthropic-messages') return b.replace(/\/v\d+[a-z]*$/i, '')
-  // Gemini：适配器不补版本段 ⇒ 缺了就补 v1beta（Gemini 当前稳定版本，与 Google SDK 默认一致）
-  if (proto === 'google-generative-ai') return /\/v\d+[a-z]*$/i.test(b) ? b : `${b}/v1beta`
+  /* Gemini：适配器自己不补版本段，而官方端点是 /v1beta/models/…:generateContent
+     ⇒ 带了版本段就**换成** v1beta，没带就补上。
+     ★1203 从"有就保留"改成"有就替换"的原因：模型级协议上线后，同一个 base
+     （如 api.unifyllm.top/v1）要同时服务 openai/anthropic（/v1）和 gemini（/v1beta）。
+     保留原样会拼出 /v1/models/…:generateContent，实测直接 503 model_not_found。 */
+  if (proto === 'google-generative-ai') {
+    return /\/v\d+[a-z]*$/i.test(b) ? b.replace(/\/v\d+[a-z]*$/i, '/v1beta') : `${b}/v1beta`
+  }
   return b
 }
 
+/** ★1203：**有效协议的唯一真相源** —— 模型级覆盖 > 供应商级 > openai-completions。
+ *  为什么要有它：协议原本只是供应商级字段（一个供应商一套协议）。要支持"同一个账号/网关下
+ *  不同模型走不同协议"（Unify 实测：claude 走 /v1/messages、gemini 走 /v1beta、其余走 /responses），
+ *  必须允许模型覆盖。所有需要"这次请求走哪套协议"的地方**一律调这里**，
+ *  绝不能再直接读 `p.protocol` —— 那样模型级设置会被静默忽略（且极难查）。
+ *
+ *  modelId 可以不传（测连接/取模型这类只到供应商粒度的场景），此时就是供应商默认协议。 */
+export function effectiveProtocol(p: { protocol?: LlmProtocol; models?: ProviderModel[] }, modelId?: string): LlmProtocol {
+  const m = modelId ? (p.models || []).find(x => x.id === modelId) : undefined
+  return m?.protocol || p.protocol || 'openai-completions'
+}
+
 /** 当前 LLM 调用配置（provider/base/apiKey/model/proxy/protocol/effort） */
-export function currentLlmConfig(): { providerId: string; providerName: string; base: string; apiKey: string; model: string; proxyUrl: string; protocol: 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai'; effort?: string | null } {
+export function currentLlmConfig(): { providerId: string; providerName: string; base: string; apiKey: string; model: string; proxyUrl: string; protocol: LlmProtocol; effort?: string | null } {
   const p = activeProvider()
   const model = activeModelId()
+  /* ★1203：base 和 protocol 必须**按同一个有效协议**算 —— 漏一处就会拼出
+     "anthropic 协议打到 /v1/v1/messages" 这种错路径（endpointBase 对各家版本段处理不同）。 */
+  const proto = effectiveProtocol(p, model)
   return {
     providerId: p.id,
     providerName: p.name,
-    base: endpointBase(p.base, p.protocol),
+    base: endpointBase(p.base, proto),
     apiKey: plainKey(p),
     model,
     proxyUrl: (p as any).proxyUrl || '',
-    protocol: p.protocol || 'openai-completions',
+    protocol: proto,
     // 全局推理强度：钳到该模型可用挡（非推理模型 → null，调用侧据此不发 reasoning_effort）
     effort: clampEffort(p.id, model, state.activeEffort),
   }
@@ -619,7 +688,7 @@ export function setBackgroundModel(providerId: string, modelId: string, effort?:
     调用方看 `configured`：false ⇒ 别调 LLM，直接把 `reason` 报给用户 + 提醒去设置里选。 */
 type BackgroundLlmConfig = {
   providerId: string; providerName: string; base: string; apiKey: string; model: string
-  proxyUrl: string; protocol: 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai'
+  proxyUrl: string; protocol: LlmProtocol
   effort?: string | null
   /** true = 配好了、可用；false = 未配置 / 所指供应商不存在·被停用·缺 Key（此时各字段为空串） */
   configured: boolean
@@ -641,11 +710,11 @@ export function backgroundLlmConfig(): BackgroundLlmConfig {
   return {
     providerId: p.id,
     providerName: p.name,
-    base: endpointBase(p.base, p.protocol),
+    base: endpointBase(p.base, effectiveProtocol(p, bgMid)),
     apiKey: plainKey(p),
     model: bgMid,
     proxyUrl: (p as any).proxyUrl || '',
-    protocol: p.protocol || 'openai-completions',
+    protocol: effectiveProtocol(p, bgMid),
     // ★1013：强度用**后台模型自己的**设置（原来借用全局聊天强度 —— 后台/对话强度被绑在一起）
     effort: clampEffort(p.id, bgMid, state.backgroundEffort),
     configured: true,
@@ -659,6 +728,20 @@ export function setProviderProtocol(providerId: string, protocol: ProviderConfig
   if (!p) return
   if (protocol && protocol !== 'openai-completions') p.protocol = protocol
   else delete p.protocol
+  persist()
+}
+
+/** ★1203：设/清**单个模型**的协议覆盖。
+ *  传空 = 删掉覆盖、回到"跟随供应商"（不是写成 openai-completions —— 两者语义不同：
+ *  供应商是 anthropic 时，"跟随"必须还是 anthropic，写成 completions 会打错协议）。
+ *  找不到供应商/模型就静默不动（与 setProviderProtocol 的既有口径一致）。 */
+export function setModelProtocol(providerId: string, modelId: string, protocol?: LlmProtocol): void {
+  const p = state.providers.find(x => x.id === providerId)
+  if (!p) return
+  const m = (p.models || []).find(x => x.id === modelId)
+  if (!m) return
+  if (protocol) m.protocol = protocol
+  else delete m.protocol
   persist()
 }
 
@@ -1173,6 +1256,35 @@ export function setProviderKey(providerId: string, apiKey: string): void {
   }
 }
 
+/** ★1203：写「分组 → key」表（品牌包专用：一个账号多个分组、每组一把 key）。
+ *  值一律加密落盘；解密成功的才进明文缓存（理由同 setProviderKey 的 0930 注释：
+ *  缓存空串会绕过明确报错，变成 401 谜案）。缓存键必须与 plainModelKeyById 一致（`id#group`）。 */
+export function setProviderGroupKeys(providerId: string, keys: Record<string, string>): void {
+  const p = state.providers.find(x => x.id === providerId)
+  if (!p) return
+  /* ★1207：先把"缓存里还没有的明文"**一次批量加密**（DPAPI 每起一次 PowerShell 要 0.3~3 秒，
+     逐个加密 8 个分组 = 主线程被堵 8 秒，实测 app 启动后头几秒所有请求一起排队）。
+     批量后 sealedKey() 全部命中缓存，只付一次进程调用。 */
+  const pending = Object.values(keys || {})
+    .map(k => String(k || '').trim())
+    .filter(k => k && !isEncrypted(k) && !_sealedCache.has(k))
+  if (pending.length > 1) {
+    const sealed = encryptDpapiBatch(pending)
+    pending.forEach((k, i) => _sealedCache.set(k, sealed[i]))
+  }
+  const next: Record<string, string> = {}
+  for (const [g, k] of Object.entries(keys || {})) {
+    const plain = String(k || '').trim()
+    if (!g || !plain) continue
+    next[g] = sealedKey(plain)
+    const r = decryptKey(plain)
+    if (r.ok) plainKeyCache.set(`${providerId}#${g}`, r.key)
+    else plainKeyCache.delete(`${providerId}#${g}`)
+  }
+  p.groupKeys = next
+  persist()
+}
+
 /** 0917：写入供应商头像（data URL 或静态路径）。传空串 = 恢复默认自带图标 */
 export function setProviderLogo(providerId: string, logo: string): void {
   const p = state.providers.find(x => x.id === providerId)
@@ -1345,7 +1457,9 @@ export async function fetchModelsRemote(providerId: string): Promise<{ ok: boole
   if (!p) return { ok: false, models: [], caps: [], msg: '供应商不存在' }
   if (!p.apiKey) return { ok: false, models: [], caps: [], msg: '未填 API Key' }
   const key = plainKey(p)                                                    // ★ 0930 加密后取明文（解不开会抛明确错，不会静默发空 key）
-  const proto = p.protocol || 'openai-completions'
+  /* ★1203：取模型列表是**供应商粒度**的事（打的是这家的 /models），与某个模型走什么协议无关
+     ⇒ 这里显式不传 modelId，等价于"供应商默认协议"。 */
+  const proto = effectiveProtocol(p)
   // ★1116：取模型与真实对话**用同一个 base 口径**（原来各自一套守卫 → "取得到模型、发不出消息"）
   const base = endpointBase(p.base, proto)
   try {
@@ -1422,7 +1536,8 @@ export async function testConnectionRemote(providerId: string, modelId?: string)
   if (!p.apiKey) return { ok: false, msg: '该供应商未填写 API Key' }
   const key = plainKey(p)                                                    // ★ 0930 同 fetchModelsRemote：解不开就抛明确错
   const model = modelId || activeModelId()
-  const proto = p.protocol || 'openai-completions'
+  /* ★1203：测的是**这个模型**能不能用 ⇒ 必须用有效协议（模型级覆盖可能和供应商不同） */
+  const proto = effectiveProtocol(p, model)
   // ★1116：与取模型、真实对话同一口径（原来这里自己一套守卫，导致"测连接通过但发文 404"）
   const base = endpointBase(p.base, proto)
 

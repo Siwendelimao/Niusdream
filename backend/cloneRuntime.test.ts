@@ -142,11 +142,11 @@ test('parent redispatches only the failed ones with a new explicit call (callId/
   assert.equal(first.details.spawned, 3)
 })
 
-test('single-task call is legal (1~MAX), two-task batch still unchanged', async () => {
+test('one-clone call is refused (派 1 个不如自己动手), two-task batch still unchanged', async () => {
   const f = context()
   const tool = buildCloneTools(f.ctx)[0]
-  const one = await tool.execute('single', { tasks: [{ task: '只读一个文件' }] })
-  assert.equal(one.details.spawned, 1); assert.equal(one.details.completed, 1)
+  /* ★1204（老板拍板）：数量下限是 2 —— 一件独立任务就该主 agent 自己干 */
+  await assert.rejects(() => tool.execute('single', { tasks: [{ task: '只读一个文件' }] }), /至少要派 2 个/)
   await assert.rejects(() => tool.execute('empty', { tasks: [] }))
   await assert.rejects(() => tool.execute('blank', { tasks: [{ task: '  ' }] }))
   const two = await tool.execute('pair', tasks)
@@ -159,13 +159,14 @@ test('a clone may take more than 30 model turns in the same attempt and still fi
     ? { content: [{ type: 'toolCall', id: 'finish', name: 'bb_write', arguments: { result: '35 轮后交卷', finish: true } }] }
     : { content: [{ type: 'toolCall', id: `read-${turn}`, name: 'fs_read', arguments: { path: `C:/clone-test/${turn}.md` } }] }) })
   f.ctx.tools = [{ name: 'fs_read', parameters: { type: 'object', properties: { path: { type: 'string' } } }, execute: async () => { reads++; return { content: [{ type: 'text', text: 'ok' }] } } } as any]
-  const r = await buildCloneTools(f.ctx)[0].execute('long-run', { tasks: [{ task: '翻 35 个文件后总结' }] })
-  const run = [...f.runs.values()][0]
-  assert.equal(reads, 35, '35 次工具轮都真的执行了')
-  assert.equal(run.status, 'done', '同一 attempt 跑满 35 轮仍能完成')
-  assert.equal(run.attempt, 1)
-  assert.ok(!/30 次模型调用上限/.test(String(run.error || '')))
-  assert.equal(r.details.completed, 1)
+  const r = await buildCloneTools(f.ctx)[0].execute('long-run', { tasks: [{ task: '翻 35 个文件后总结' }, { task: '再核一遍目录' }] })
+  const runs = [...f.runs.values()]
+  assert.equal(runs.length, 2, '两个分身都真的跑起来')
+  assert.ok(runs.every(x => x.status === 'done'), '两个分身的同一 attempt 都能跑满 35 轮')
+  assert.ok(reads >= 35, '工具轮真的执行了')
+  assert.ok(runs.every(x => x.attempt === 1))
+  assert.ok(!/30 次模型调用上限/.test(String(runs.map(x => x.error || '').join('\n'))))
+  assert.equal(r.details.completed, 2)
 })
 
 test('empty output is not successful and is not retried automatically', async () => {

@@ -1,10 +1,27 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { classifyFailure, failureHint, hintWithCode, extractHttpCode, retryLadderMinutes } from './llmFailure.ts'
+import { classifyFailure, failureHint, hintWithCode, extractHttpCode, httpCodeOf, retryLadderMinutes } from './llmFailure.ts'
 
 /* 分类是"要不要重试"与"用户看到什么话"的唯一源：这份测试同时锁两件事 ——
    ① 各类错误的 verdict/retryCap（行为）
    ② 文案不再写死轮数（★1124c 老板实测的"没重试却报重试 5 轮"） */
+
+test('SDK status followed by JSON: explicit thinking rejection is fatal', () => {
+  for (const text of [
+    '400 {"error":{"message":"\\\"thinking.type.enabled\\\" is not supported for this model"}}',
+    '400 {"error":{"message":"thinkingLevel is not supported for this model"}}',
+  ]) {
+    assert.equal(httpCodeOf(text), 400)
+    assert.deepEqual(classifyFailure(text), { kind: 'bad-params', verdict: 'fatal', retryCap: 0 })
+  }
+  assert.equal(classifyFailure('400 {"error":"upstream glitch"}').retryCap, 2)
+})
+
+test('Google 原生 SDK 拒绝自定义 fetch：立即停，并指向清代理', () => {
+  const msg = 'Custom fetch is not supported by the Google Generative AI adapter'
+  assert.deepEqual(classifyFailure(msg), { kind: 'client-config', verdict: 'fatal', retryCap: 0 })
+  assert.match(failureHint(msg).full, /清空该供应商的代理/)
+})
 
 test('主动中止优先于一切：绝不当网络故障、绝不进重试', () => {
   for (const msg of ['Request was aborted', '[aborted]', 'cancelled by user', 'ECONNRESET aborted by user']) {

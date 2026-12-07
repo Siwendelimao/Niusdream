@@ -433,6 +433,9 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
   const recentAttemptByMember = db.prepare(`
     SELECT a.memberId AS memberId, a.requestId AS requestId, a.id AS attemptId, a.phase AS phase,
            r.title AS title,
+           /* ★1142（老板："汇报时也知道原因"）：失败原因原文带出来 —— 回归卡那行"失败第 N 次"
+              后面就能跟上真实原因，不再是干巴巴一句"失败"。 */
+           a.evidence AS evidence,
            /* ★1128：rounds = **该成员该负责任的尝试数** —— 供应商侧不可用（failureClass='env'）
               不算成员跑坏了一轮，所以不进去。换段判据（"跑满 3 次"）读的就是这一列。 */
            (SELECT COUNT(*) FROM attempt x WHERE x.requestId = a.requestId AND COALESCE(x.failureClass, '') <> 'env') AS rounds
@@ -442,6 +445,8 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
   const insert = db.prepare('INSERT INTO request (messageId, partKey, title, quote, acceptance, verify, needsVisualCheck) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *')
   const enqueue = db.prepare("INSERT INTO attempt (requestId, revision, memberId, phase) VALUES (?, ?, ?, 'queued') RETURNING *")
   const revise = db.prepare('UPDATE request SET revision = revision + 1, acceptance = ? WHERE id = ? RETURNING *')
+  /* ★1133：补判据 = 改这一条需求的要求。与 revise 同一事务、同一版本号 —— 判据和验收文本是一件事。 */
+  const setVerify = db.prepare('UPDATE request SET verify = ? WHERE id = ? RETURNING *')
   const insertRevision = db.prepare('INSERT INTO request_revision (requestId, revision, messageId, quote, acceptance, kind, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
   const revisionsOf = db.prepare('SELECT revision, messageId, quote, acceptance, kind, at FROM request_revision WHERE requestId = ? ORDER BY revision')
   const revisionBySource = db.prepare("SELECT revision, messageId, quote, acceptance, kind, at FROM request_revision WHERE requestId = ? AND messageId = ? AND kind = 'revise'")
@@ -538,6 +543,8 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
   const markAbandoned = db.prepare('UPDATE request SET abandonedAt = ? WHERE id = ? AND abandonedAt IS NULL')
   const markReworkedStmt = db.prepare('UPDATE request SET reworkedTo = ? WHERE id = ? AND reworkedTo IS NULL')
   const allRoots = db.prepare(`SELECT DISTINCT root FROM dispatch_batch WHERE root IS NOT NULL AND root <> ''`)
+  /* ★1131（团队任务 #9）：预览要把「成员写下的**相对**路径」归一到它真正落盘的位置 —— 各单工作区根是同一条账本事实。 */
+  const allWorkspaces = db.prepare(`SELECT DISTINCT root FROM attempt_workspace WHERE root IS NOT NULL AND root <> ''`)
   const liveAttemptIds = db.prepare(`SELECT id FROM attempt WHERE phase IN ('queued','running','submitted','interrupted')`)
   const bindBatch = db.prepare('UPDATE request SET batchId = ? WHERE id = ? AND batchId IS NULL RETURNING id')
   const batchOfRequest = db.prepare('SELECT batchId FROM request WHERE id = ?')
@@ -565,6 +572,10 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
     WHERE s.id > ? ORDER BY s.id LIMIT ?`)
   const settlementItems = db.prepare(`SELECT i.requestId, i.revision, i.attemptId, a.phase, a.memberId, a.artifact, rq.title,
       a.failureClass,
+      /* ★1149c（真机验证发现：简报里没出来原因）：这里原来**没选 evidence**，所以
+         settlementView 拼的 failureReason 恒为 null ⇒ 主 agent 只看到"执行失败"，
+         看不到"成员声明做不了（missing-input）：域名不存在"这种真实原因。补上。 */
+      a.evidence,
       CASE WHEN rr.attemptId IS NULL THEN 0 ELSE 1 END AS recoveryChecked
     FROM stage_item i JOIN attempt a ON a.id = i.attemptId
     JOIN request rq ON rq.id = i.requestId
@@ -682,19 +693,14 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
       const batchId = (batchOfRequest.get(a.requestId) as { batchId: number | null } | undefined)?.batchId
       if (typeof batchId === 'number') stoppedBatches.add(batchId)
     }
-    /* ★1130（老板拍板方案 A："交回就通知"，不再等整批终结）：
-       成员一交回（running → submitted）就把这条批次登记给宿主结算。
-       `settleBatch` 自己的判据是"每单都有 attempt、且都不在 queued/running"（submitted 算交回），
-       所以这里只是把"该结算了"这个信号提前到交付那一刻：**一批活全交回来了就出回归卡**，
-       不管自动验收过没过、有没有停在等人审。
-       幂等不变：`insertSettlement` 的 UNIQUE(batchId, attemptKey) 保证同一次尝试只结算一次 ⇒
-       之后用户点通过/驳回不会再冒第二张卡（这正是老板要的"通过静默"）。
-       原口径只认终态（上面 647-654 的历史注释），结果就是"自动验收没过、停在待审"时整批不通知，
-       用户点了通过才出卡 —— 老板实测到的就是这个。 */
-    if (phase === 'submitted') {
-      const batchId = (batchOfRequest.get(a.requestId) as { batchId: number | null } | undefined)?.batchId
-      if (typeof batchId === 'number' && batchAllReturned(batchId)) stoppedBatches.add(batchId)
-    }
+    /* ★1140（老板 2026-12-01 重新拍板，**推翻 ★1130 的"交回就通知"**）：
+       "正常来说完成也不会立刻发简报，都是等这一批验收完才一起出内联通知"；
+       而且实测（会话 168b41f7 账本）一次派单打回两次 + 最终驳回，出了**三张**简报：
+       batchId=4 的 settlement 4/5/6 分别指向 attempt 5/6/7 —— 三张卡全来自这里。
+       现在**只在真终态结算**（上面那段 `SETTLED_PHASES` 的判断），`submitted` 不再登记结算：
+       · 打回（rework）天然不结算 —— 事务提交后这一单最新 attempt 是 queued，`batchAllReturned` 不成立；
+       · 驳回 / 通过 / 停用 / 中断 ⇒ 结算一次，整批一起出内联通知。
+       代价（老板已知悉）：成员交付后不再"立刻"出简报，要等自动验收跑完（几秒~几十秒）。 */
     return row
   }
   /** One settlement rendered for readers: stored identity + standing derived from attempt rows. */
@@ -716,6 +722,10 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
            judge（判据自身非法）/ env（供应商不可用）都会**不再自动重试**，
            卡上必须说清"为什么失败"，否则用户看到"失败"会以为还会重来（②的 needs-human 上报就落在这里）。 */
         failureClass: attempt.failureClass ?? null,
+        /* ★1142（老板："触发直接判失败，并且汇报时主 agent 也知道原因"）：
+           失败**原因原文**跟着结算视图一起出去 —— 阶段简报 / 回归卡都读这一份。
+           只在失败态带（通过的单不需要把证据塞进简报，避免噪音）。 */
+        failureReason: attempt.phase === 'accepted' ? null : String(attempt.evidence || '').slice(0, 800) || null,
         /* ★1124：这条是**自动验收（硬判据）**过的吗（证据前缀由 autoVerifySubmission 写入）——
            简报要靠它区分"真读过产物"和"仅报告层面验收"，别把两种说成一回事。 */
         autoVerified: typeof attempt.evidence === 'string' && attempt.evidence.startsWith('自动验收（硬判据）'),
@@ -910,7 +920,7 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
         for (const item of items) {
           const r = req(item.requestId)
           if (!r.verify) {
-            throw new Error(`需求 #${item.requestId} 还没有判据，不能开工：请先用 team_v2_update 补判据（改代码填 command / 改界面填 ui / 写文档或交证据文件填 files），再开工。`)
+            throw new Error(`需求 #${item.requestId} 还没有判据，不能开工：请先用 team_v2_revise 补判据（改代码填 command / 改界面填 ui / 写文档或交证据文件填 files），再开工。`)
           }
         }
         const batch = insertBatch.get(authorization, Date.now(), rootDir) as { id: number }
@@ -1024,7 +1034,7 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
         而用户眼里"改需求"就是一个动作（与 `rework` 同一个原子性理由）。
         边界（硬）：只接受 草稿（没有 attempt）/ queued（还没开工、没有任何副作用）。
         running / submitted / interrupted 一律拒绝 —— 那几种已经产生副作用事实，必须走结算路径。 */
-    reviseBeforeStart(requestId: number, acceptance: string, source: { messageId: string; quote: string }) {
+    reviseBeforeStart(requestId: number, acceptance: string, source: { messageId: string; quote: string }, verify?: unknown) {
       return atomic(() => {
         const current = req(requestId)
         const old = latest(requestId)
@@ -1041,10 +1051,13 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
         if (old && old.phase === 'queued') advance(old, 'cancelled', old.artifact, '改需求前撤回（还没开工，无副作用）')
         ensureBaseline(current)
         const updated = revise.get(text, requestId) as Request
-        insertRevision.run(requestId, updated.revision, src.messageId, src.quote, text, 'revise', Date.now())
+        /* ★1133：判据和验收文本是同一条需求的要求 ⇒ 同一个版本号、同一个事务。
+           没有这一步，"草稿漏填判据"就永远补不上（老板实测：7 条草稿只能干等）。 */
+        const withVerify = verify ? (setVerify.get(JSON.stringify(verify), requestId) as Request) : updated
+        insertRevision.run(requestId, withVerify.revision, src.messageId, src.quote, text, 'revise', Date.now())
         /* 草稿没有执行人 ⇒ 不 assign（谁做在开工那一刻才定，见 resolveTeamV2Drafts 的口径）。 */
-        const attempt = old ? (enqueue.get(requestId, updated.revision, old.memberId) as Attempt) : null
-        return { request: updated, attempt, replayed: false }
+        const attempt = old ? (enqueue.get(requestId, withVerify.revision, old.memberId) as Attempt) : null
+        return { request: withVerify, attempt, replayed: false }
       })
     },
     /** 要求版本历史（阶段1补正）：只读、按版本升序。`kind='legacy'` 表示"阶段1之前的历史、来源不可核"，不是伪造版本。 */
@@ -1798,6 +1811,12 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
     },
     /** ★1124：按 attemptId 单查（中断单合并沙箱产物时要看它有没有 artifact）。 */
     attemptById(attemptId: number) { return attemptByIdStmt.get(attemptId) as Attempt | undefined },
+    /** ★1141（老板："明知一轮就失败、下一轮派了也不会好，能不能直接判结束"）：
+     *  这一单的全部尝试（按 id 升序）。调用方拿它判"上一次失败原因是不是和这次一模一样"。 */
+    attemptsOf(requestId: number) {
+      req(requestId)
+      return attempts.all(requestId) as Attempt[]
+    },
     /** ★1124：这一单的执行工作区（双槽下是 <父工作区>/.nis-attempts/<id>）。 */
     workspaceOf(attemptId: number) { const row = workspaceFor.get(attemptId) as { root?: string } | undefined; return row?.root },
     /** 这一单的**项目根**（派工那一刻落库的唯一事实，批次级）。null = 老账本没声明 ⇒
@@ -1806,6 +1825,10 @@ export function openTeamV2Ledger(file: string, onCommittedChange?: (stoppedBatch
       const row = rootOfRequest.get(requestId) as { root?: string | null } | undefined
       const root = typeof row?.root === 'string' ? row.root.trim() : ''
       return root || null
+    },
+    /** 这个账本里**声明过的所有单工作区根**（去重）—— 只读预览拿它当"成员相对路径"的基准候选。 */
+    workspaceRoots() {
+      return (allWorkspaces.all() as Array<{ root: string }>).map(row => String(row.root || '').trim()).filter(Boolean)
     },
     /** 这个账本里**声明过的所有项目根**（去重）—— 启动清理孤儿 worktree 时要按它逐个扫。 */
     roots() {

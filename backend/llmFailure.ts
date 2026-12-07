@@ -35,6 +35,7 @@ export type FailKind =
   | 'ctx-overflow'      // 上下文/输入超限
   | 'max-tokens'        // max_tokens 越界
   | 'bad-params'        // 其他参数非法（400/422）
+  | 'client-config'     // 本机请求形态不被协议支持（如 Google 原生 SDK 拒绝自定义 fetch）
   | 'rate-limit'        // 429 限流
   | 'upstream-5xx'      // 5xx 网关/服务端故障
   | 'upstream-timeout'  // 上游超时（多为无状态码）
@@ -64,7 +65,7 @@ const RETRY_UNKNOWN = (kind: FailKind, cap: number): FailureClass => ({ kind, ve
 /** 从错误文本里取 HTTP 状态码 —— 判定用，只认明确形态，避免把 token 数（1048576 之类）当码。 */
 export function httpCodeOf(msg: string): number {
   const raw = String(msg || '')
-  const head = /^\s*(\d{3})\s*:/.exec(raw)              // '429: {...}'
+  const head = /^\s*([45]\d{2})(?:\s*:|\s+(?=\{))/.exec(raw) // '429: ...' or SDK '400 {...}'
   if (head) return Number(head[1])
   const j = /"(?:code|status|status_code)"\s*:\s*"?(\d{3})"?/i.exec(raw)   // {"code":429}
   if (j) return Number(j[1])
@@ -99,6 +100,7 @@ const ABORT_RE = /\brequest\s+(?:was\s+|is\s+)?abort(?:ed)?\b|^\[aborted\]|abort
 /* 确定性错误（命中即停，重试无用）—— **顺序即优先级**，前面的命中就不看后面
    （如 403 token plan 不会被"模型不存在"抢走；`invalid model` 归模型类而不是参数类）。 */
 const FATAL_PATTERNS: Array<[FailKind, RegExp]> = [
+  ['client-config', /custom fetch is not supported/i],
   ['quota', /insufficient\s+(credits?|quota|balance)|quota\s+exceeded|exceeded your (current )?quota|payment required|欠费|余额不足|额度不足|积分不足/],
   ['plan', /token plan|permission_denied|permission denied|not available in the current|upgrade your (plan|subscription)|no access to (this )?model|does not have (access|permission)/],
   ['auth', /unauthorized|invalid api key|incorrect api key|invalid_api_key|authentication/],
@@ -149,6 +151,8 @@ export function rawNetworkToken(msg: string): string {
   return NETWORK_TEXT.find(k => s.includes(k)) || ''
 }
 
+const UNSUPPORTED_THINKING_PARAMETER = /thinking\.type\.enabled[^\n]{0,100}is not supported|(?:thinkinglevel|thinkingbudget)[^\n]{0,80}(?:not supported|unsupported)|(?:not supported|unsupported)[^\n]{0,80}(?:thinkinglevel|thinkingbudget)/i
+
 /**
  * 一次分类：同时回答"这是哪类错"和"要不要重试、几轮"。
  * 判决顺序：主动中止 → 有状态码（按码）→ 确定性名单 → 瞬时名单 → 网络形态 → 未知档。
@@ -180,6 +184,7 @@ export function classifyFailure(msg: string): FailureClass {
     }
     /* ★1124c：认不出的 400/422 = 网关抽风（老板实测"重发就正常"）⇒ 2 轮短重试。
        参数真非法的情况照样命中上面的确定性名单，不会被这里放进来。 */
+    if ((code === 400 || code === 422) && UNSUPPORTED_THINKING_PARAMETER.test(s)) return FATAL('bad-params')
     if (code === 400 || code === 422) return RETRY_UNKNOWN('bad-params', BAD_REQUEST_RETRY_CAP)
     return FATAL('bad-params')
   }
@@ -268,6 +273,12 @@ export function failureHint(msg: string, mode: ErrMode = 'fatal', retries = 0): 
         full: `这一步没跑起来：**请求参数非法**（invalid_request / bad request）——${stop}。`
           + '常见触发：输出上限/上下文等模型配置、会话里有不被支持的内容格式、供应商改了接口口径。'
           + '① 看下面的原始报错定位；② 换个模型试（最快分辨是不是配置问题）；③ 或把这条会话的可疑内容删掉重发。',
+      }
+    case 'client-config':
+      return {
+        short: '本机请求形态不被该协议接受：清空该供应商的代理后重发。',
+        full: '这一步没跑起来：**本机给 Google 原生协议套了自定义请求（代理 / 抓包探针 / 推理剥离），而 @google/genai 不接受自定义 fetch**——重试无用。'
+          + '① 去「设置→供应商」清空该供应商的代理（Google 原生协议无法走供应商代理）；② 若必须走代理，改用 OpenAI 兼容协议的端点；③ 需要抓包排查时先临时关掉探针开关。',
       }
     case 'rate-limit':
       return {
