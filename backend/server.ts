@@ -89,6 +89,8 @@ import { LAZY_FAMILIES, familyIndexLine, splitToolsForRequest, shouldMountLoader
 import { buildProfileBlock, parseProfileLinks, profileEntries, readProfile, writeProfile } from './memoryProfile.ts'
 /* ★1122：软件环境的安装源**远程可配**（改源不用重新打包）—— 域名白名单钉在代码里防篡改 */
 import { loadEnvSources, DEFAULT_SOURCES, fillTemplate } from './envSources.ts'
+import { bundledNpmCli } from './gitExe.ts'
+import { downloadEnvAsset, embedDownloadSources, EMBED_ARCHIVE, EMBED_DIRECTORY, memoryVenvExecutable } from './envAsset.ts'
 import { listChanges, readObject, checkConflict, restoreChange, putObject, saveChanges, listOrphanWorkdirs, setWorkdirsRootProvider, removeWorkdir, diffStatByHash, resolveChangePath, changeStatus, turnSummaries, enforceBudget, setHistoryQuota, historyStats, autoCleanHistory, unifiedDiff, changePathForRelative, type HistoryChange } from './fileHistory.ts'
 import { memoryBridge, buildMemoryTools, setProfileWriteConfirm, setKnowledgeScope, resetMemoryPython, BRIDGE_SCRIPT, USING_BUNDLED_KERNEL, currentMemoryDir, defaultMemoryDir, setDistillLlm, coreDigestLine, memoryPythonCommand } from './memoryBridge.ts'
 import { listPinned, pinPinned, unpinPinned, type PinnedKind } from './pinnedStore.ts'
@@ -8656,8 +8658,8 @@ const APPROVAL_TIMEOUT_MS = 10 * 60 * 1000
 function createSession(title?: string, workDir?: string, presetId?: string, system?: string, teamId?: string, origin?: string, projectId?: string,
   /* ★1035-E：**子会话**（成员单聊）扩展项。用对象而不是继续加位置参数 ——
      这个函数已经有 7 个位置参数了，再加就没人记得住顺序（加一个可选对象不改任何老调用点）。 */
-  extra?: { parentSessionId?: string; memberId?: string }): SessionView {
-  const id = crypto.randomUUID()
+  extra?: { parentSessionId?: string; memberId?: string; id?: string }): SessionView {
+  const id = extra?.id ?? crypto.randomUUID()
   const now = Date.now()
   // 会话工作区：传入即创建（普通聊天=储存目录下的时间戳子目录；项目=root_path 已存在，recursive 幂等）
   let resolvedWorkDir: string | undefined
@@ -8895,7 +8897,8 @@ function buildDynamicSystem(session: SessionView | undefined): string {
     '# 事实底线\n'
     + '只报告本次会话里由命令输出/文件内容/退出码确实确立的事实。\n'
     + '会话里没有的细节，直说"没有证据"，不许编。\n'
-    + '不确定就说不确定；不要为了让对话顺畅而假装同意。'
+    + '不确定就说不确定；不要为了让对话顺畅而假装同意。\n'
+    + '工具轮数、执行时长和历史长短不是上下文占用。没有当前会话的运行时占用或明确的窗口超限错误，不得声称上下文快满，也不得以此停工或建议另开窗口。'
   )
   if (!lite && (globalSettings as any).agentMdEnabled !== false) {
     const agentMd = readAgentMd(session?.workDir)
@@ -17368,6 +17371,46 @@ function imageUrlsOf(content: any[]): string[] {
   return out
 }
 
+// 用户回声、历史、实时投影使用同一份展示文本。先还原位置再剥注入，不能先把图片段丢掉。
+function userPromptOf(message: { content?: any; id?: string; timestamp?: number }) {
+  const content = Array.isArray(message.content) ? message.content : []
+  const ordered = contentToSegments(content)
+  const markedText = ordered ? segsToMarkedText(ordered) : content
+    .filter((block: any) => block?.type === 'text').map((block: any) => String(block.text || '')).join('\n')
+  const original = splitImageMarkerSegments(markedText)
+  const imageBlocks = content.filter((block: any) => block?.type === 'image')
+  const base = !ordered && original.some(s => s.type === 'image') && !original.some(s => s.type === 'image' && s.index === 0) ? 1 : 0
+  const referenced = new Set(original.flatMap(s => s.type === 'image' ? [s.index - base] : []))
+  const images: string[] = []
+  const indexes = new Map<number, number>()
+  const projectImage = (index: number) => {
+    if (indexes.has(index)) return indexes.get(index)!
+    const [url] = imageUrlsOf([imageBlocks[index]])
+    if (!url) return undefined
+    const projected = images.push(url) - 1
+    indexes.set(index, projected)
+    return projected
+  }
+  const segments = splitImageMarkerSegments(stripInjectedLines(markedText, { keepSkillTag: true })).flatMap<ReturnType<typeof splitImageMarkerSegments>[number]>(s => {
+    if (s.type === 'text') return [s]
+    const index = projectImage(s.index - base)
+    return index === undefined ? [] : [{ type: 'image' as const, index }]
+  })
+  // 旧格式可有未标位的附件；清洗删掉的标记不是未标位附件，不能再补回来。
+  for (let i = 0; i < imageBlocks.length; i++) {
+    if (referenced.has(i)) continue
+    const index = projectImage(i)
+    if (index !== undefined) segments.push({ type: 'image', index })
+  }
+  return {
+    text: segsToMarkedText(segments),
+    id: String(message.id || ''),
+    time: Number(message.timestamp) || 0,
+    ...(images.length ? { images } : {}),
+    ...(segments.some(segment => segment.type === 'image') ? { segments } : {}),
+  }
+}
+
 /** 截断「第 turnIndex 轮」及其之后 —— **全仓唯一实现**（session.deleteTurn 与 session.prompt 的编辑重发共用）。
  *
  *  为什么必须唯一：transcript（pi 的消息数组，下一轮真正喂模型的）与 DSH messages（展示兜底）是
@@ -17812,16 +17855,8 @@ function promptDupReason(sessionId: string, rpcId: string): 'running' | 'queued'
   const rid = String(rpcId || '')
   if (!sid || !rid) return null
   if (pendingUserRpcId.get(sid) === rid) return 'running'
-  try {
-    if (queueSnapshot(sid).some((q: any) => String(q?.id || '') === rid)) return 'queued'
-  } catch { /* 队列快照取不到不影响其余判据 */ }
-  const s: any = sessions.get(sid)
-  const t: any[] = Array.isArray(s?.transcript) ? s.transcript : []
-  /* 只扫末尾 200 条：同一条消息的重复投递必然发生在最近这一段（全表扫是纯浪费） */
-  for (let i = t.length - 1; i >= 0 && i >= t.length - 200; i--) {
-    const m = t[i]
-    if (m?.role === 'user' && String(m?.id || '') === rid) return 'landed'
-  }
+  if (queueSnapshot(sid).some(q => q.id === rid)) return 'queued'
+  if (sessions.get(sid)?.messages.some(m => m.role === 'user' && m.id === rid)) return 'landed'
   return null
 }
 
@@ -18159,6 +18194,7 @@ function buildTurnProjection(sessionId: string, opts?: { requireRunning?: boolea
             const um: any = _lu >= 0 ? _msgs[_lu] : null
             if (!um) return undefined
             if (teamReturnIdentity(um)) return { text: '', id: '' }
+            if (_kind === 'user' && !isInjectedUserMsg(um)) return userPromptOf(um)
             const cs = Array.isArray(um.content) ? um.content : []
             const tx = cs.filter((c: any) => c?.type === 'text').map((c: any) => String(c.text || '')).join('\n')
             const imgs = imageUrlsOf(cs)
@@ -18264,6 +18300,7 @@ function mapEffort(effort: string, base = ''): string | null {
 type EnvJobState = {
   id: string; envId: string; status: 'running' | 'queued' | 'done' | 'error'; log: string[]; error?: string
   startedAt: number; finishedAt?: number
+  downloadSource?: string
   /** 0917 进度：百分比 0-100（-1=未知，前端画不确定态进度条） */
   percent: number
   /** 当前阶段文案（探索 Python → 建虚拟环境 → 装依赖 → 下模型 …） */
@@ -18584,7 +18621,7 @@ function envPaths(): Record<string, string> {
   }
 }
 function memoryVenvPython(): string {
-  return path.join(memoryVenvDir(), 'Scripts', 'python.exe')
+  return memoryVenvExecutable(memoryVenvDir())
 }
 /** 安装成功标记：比每次探测 import sentence_transformers（要 3~8s）快得多且更可靠 */
 function memoryVenvMarker(): string {
@@ -18608,6 +18645,7 @@ function envBinCandidates(id: string): Array<{ bin: string; args: string[] }> {
         { bin: 'node', args: ['-v'] },
       ]
     case 'python':
+      if (process.platform !== 'win32') return [memoryVenvPython(), '/opt/homebrew/bin/python3', '/usr/local/bin/python3', 'python3'].map(bin => ({ bin, args: ['--version'] }))
       return [
         { bin: memoryVenvPython(), args: ['--version'] },
         { bin: path.join(dir, 'python.exe'), args: ['--version'] },
@@ -18635,11 +18673,7 @@ function envBinCandidates(id: string): Array<{ bin: string; args: string[] }> {
         { bin: path.join(pf86, 'Git', 'bin', 'bash.exe'), args: ['--version'] },
       ]
     case 'npm':
-      return [
-        { bin: process.execPath, args: [path.join(dir, 'npm', 'bin', 'npm-cli.js'), '--version'] },
-        { bin: process.execPath, args: [path.join(pf, 'nodejs', 'node_modules', 'npm', 'bin', 'npm-cli.js'), '--version'] },
-        { bin: path.join(pf, 'nodejs', 'node.exe'), args: [path.join(pf, 'nodejs', 'node_modules', 'npm', 'bin', 'npm-cli.js'), '--version'] },
-      ]
+      return [{ bin: process.execPath, args: [bundledNpmCli, '--version'] }]
     case 'pwsh':
       return [
         { bin: path.join(pf, 'PowerShell', '7', 'pwsh.exe'), args: ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.ToString()'] },
@@ -18738,6 +18772,7 @@ type EnvStatusItem = {
   removable: boolean
   /** 命中的实际位置（排查用；前端可选展示） */
   location?: string
+  downloadSources?: string[]
 }
 
 async function envStatus(): Promise<Record<string, EnvStatusItem>> {
@@ -18753,8 +18788,8 @@ async function envStatus(): Promise<Record<string, EnvStatusItem>> {
         version = v
         hit = c.bin
         // 判定「应用自带」：就是 NiusDream 自己的运行时（pack/node.exe 等），无需用户再装
-        bundled = id !== 'npm' && (path.resolve(c.bin) === path.resolve(process.execPath)
-          || path.resolve(c.bin) === path.resolve(path.join(path.dirname(process.execPath), 'node.exe')))
+        bundled = id === 'npm' || path.resolve(c.bin) === path.resolve(process.execPath)
+          || path.resolve(c.bin) === path.resolve(path.join(path.dirname(process.execPath), 'node.exe'))
         break
       }
     }
@@ -18772,7 +18807,7 @@ async function envStatus(): Promise<Record<string, EnvStatusItem>> {
       sizeBytes: ENV_META[id]?.sizeBytes || 0,
       bundled,
       source,
-      removable: !!version && !!marks[id],
+      removable: !bundled && !!version && !!marks[id],
       location: hit,
       note: !version ? ''
         : source === 'bundled' ? '应用自带'
@@ -18794,14 +18829,15 @@ async function envStatus(): Promise<Record<string, EnvStatusItem>> {
     source: 'nis',                       // 这套 venv 只可能是 NIS 自己建（外界不会往这儿塞）
     removable: embedOk,
     location: memoryVenvDir(),
+    downloadSources: embedDownloadSources().map(({ id }) => id),
     note: embedOk ? '' : '未装时记忆检索降级为关键词匹配（FTS）',
   }
   return res
 }
 
-function newEnvJob(envId: string): EnvJobState {
+function newEnvJob(envId: string, downloadSource?: string): EnvJobState {
   const job: EnvJobState = {
-    id: 'envjob_' + Date.now().toString(36), envId, status: 'running', log: [], startedAt: Date.now(),
+    id: 'envjob_' + Date.now().toString(36), envId, downloadSource, status: 'running', log: [], startedAt: Date.now(),
     percent: -1, phase: '', stage: 'prep', bytes: 0, totalBytes: 0, speedBps: 0, etaSec: 0, _lastBytes: 0, _lastAt: 0,
   }
   envJobs.set(job.id, job)
@@ -18938,6 +18974,11 @@ async function runEnvStep(
  * 新行为：**入队即建 job**（status='queued'，phase 显示"排队中（第 N 位）"），
  * 前一个到终态（done/error）后 pumpEnvQueue 自动启动下一个 —— 用户只管点，排队自动消化。 */
 const envQueue: string[] = []   // jobId 队列（FIFO）
+function runEnvInstall(job: EnvJobState): Promise<void> {
+  if (job.envId === 'embed') return runEmbedInstall(job)
+  if (job.envId === 'gitbash') return runGitBashInstall(job)
+  return runStandardInstall(job)
+}
 /* 0927 netfix F8: self-healing watchdog -- several terminal branches forgot pumpEnvQueue(),
    which stalled the whole install queue forever. Sweep every 30s: queued jobs + nothing running
    => pump. Catches every missed branch instead of patching them one by one. */
@@ -18956,26 +18997,29 @@ function pumpEnvQueue(): void {
     if (job && job.status === 'queued') {
       job.status = 'running'
       job.phase = '准备中'
-      void (job.envId === 'embed' ? runEmbedInstall(job) : job.envId === 'gitbash' ? runGitBashInstall(job) : runStandardInstall(job))
+      void runEnvInstall(job)
       return
     }
   }
 }
 
-function envInstallStart(envId: string): { ok: boolean; jobId?: string; error?: string; queued?: boolean; queuePos?: number } {
+function envInstallStart(envId: string, sourceId = 'github'): { ok: boolean; jobId?: string; error?: string; queued?: boolean; queuePos?: number } {
   if (!ENV_IDS.includes(envId)) return { ok: false, error: '未知环境项' }
+  if (envId === 'npm') return { ok: false, error: fs.existsSync(bundledNpmCli) ? 'npm 已随应用提供，无需安装' : '应用缺少内置 npm，请检查安装包完整性' }
+  const source = envId === 'embed' ? embedDownloadSources().find(item => item.id === sourceId) : undefined
+  if (envId === 'embed' && !source) return { ok: false, error: '所选模型下载源不可用' }
   const busy = [...envJobs.values()].find((j) => j.status === 'running' || j.status === 'queued')
   if (busy) {
     // 0925：排队而非报错 —— 建 queued job（前端轮询它可见"排队中"），前一个完成自动接上
-    const job = newEnvJob(envId)
+    const job = newEnvJob(envId, source?.url)
     job.status = 'queued'
     job.phase = `排队中（第 ${envQueue.length + 1} 位）`
     job.stage = 'prep'
     envQueue.push(job.id)
     return { ok: true, jobId: job.id, queued: true, queuePos: envQueue.length }
   }
-  const job = newEnvJob(envId)
-  void (envId === 'embed' ? runEmbedInstall(job) : envId === 'npm' ? runNpmInstall(job) : envId === 'gitbash' ? runGitBashInstall(job) : runStandardInstall(job))
+  const job = newEnvJob(envId, source?.url)
+  void runEnvInstall(job)
   return { ok: true, jobId: job.id }
 }
 
@@ -19055,56 +19099,6 @@ async function runStandardInstall(job: EnvJobState): Promise<void> {
   }
 }
 
-/** npm 安装（0930）：官方 tgz → <envDir>/npm。npm 版本钉在 NPM_VER（升级改这一处即可）。
- *  双源下载（registry.npmjs.org / npmmirror），系统自带 curl + tar，全程不依赖 PATH。 */
-const NPM_VER = '10.9.2'
-async function runNpmInstall(job: EnvJobState): Promise<void> {
-  try {
-    const dest = path.join(envInstallDir(), 'npm')
-    const tmp = path.join(envInstallDir(), '.npm-pkg.tgz')
-    const curl = path.join(String(process.env.SystemRoot || 'C:\\Windows'), 'System32', 'curl.exe')
-    // ★1010-D 顺手补同款：首次安装 envDir 可能不存在，下载前先建（不然 curl -o 秒挂）
-    fs.mkdirSync(envInstallDir(), { recursive: true })
-    // ① 下载（官方源 → 镜像）
-    job.stage = 'download'; job.percent = -1; job.bytes = 0; job.totalBytes = 0
-    let downloaded = false
-    /* ★1014f（老大："npm 也加上"）：**按目标源决定要不要代理** —— 国外源（npmjs.org）直连在国内常被限速
-       （GitHub 实测只有 7KB/s），带上系统代理；国内镜像（npmmirror）保持直连 —— 塞代理反而可能绕远。
-       curl / node 都不读系统代理，所以这件事必须我们自己做（见 systemProxyUrl()）。 */
-    const npmProxy = systemProxyUrl()
-    /* ★1122：源列表**远程可配**（官网 env-sources.json；拉不到/不合法就用内置兜底） */
-    const envSrc = await loadEnvSources()
-    const npmList = (envSrc.npm.length ? envSrc.npm : DEFAULT_SOURCES.npm)
-      .map(s => [fillTemplate(s.url, { NPM: NPM_VER }), s.label] as const)
-    for (const [url, label] of npmList) {
-      job.phase = '下载 npm ' + NPM_VER + '（' + label + '）'
-      const foreign = !/npmmirror|taobao|cnpm|tencent/i.test(url)
-      const curlArgs = ['-L', '--fail', '--retry', '2', '-o', tmp]
-      if (npmProxy && foreign) { curlArgs.push('--proxy', npmProxy); job.log.push('下载代理：' + npmProxy) }
-      curlArgs.push(url)
-      const r = await runEnvStep(job, pathPresent(curl) ? curl : 'curl', curlArgs, { timeoutMs: 10 * 60 * 1000 })
-      if (r.code === 0 && pathPresent(tmp)) { downloaded = true; break }
-    }
-    if (!downloaded) throw new Error('npm 下载失败（官方源与镜像均不可达，检查网络后重试）')
-    // ② 解压（tgz 根是 package/，剥一层进 npm/）
-    job.stage = 'install'; job.phase = '解压 npm…'; job.percent = -1
-    try { fs.rmSync(dest, { recursive: true, force: true }) } catch { /* ignore */ }
-    fs.mkdirSync(dest, { recursive: true })
-    const r2 = await runEnvStep(job, tarExe(), ['-xzf', tmp, '-C', dest, '--strip-components=1'], { timeoutMs: 3 * 60 * 1000 })
-    try { fs.rmSync(tmp, { force: true }) } catch { /* ignore */ }
-    if (r2.code !== 0) throw new Error('解压 npm 失败（见日志末尾）')
-    // ③ 校验：自带 node 跑一次 --version
-    job.phase = '校验 npm…'
-    const cli = path.join(dest, 'bin', 'npm-cli.js')
-    const v = await probeVersion(process.execPath, [cli, '--version'])
-    if (!v) throw new Error('npm 解压后校验失败（bin/npm-cli.js 不可用）')
-    markEnvInstalled('npm', 'tgz')
-    job.status = 'done'; job.percent = 100; job.stage = 'done'; job.phase = '完成'; job.finishedAt = Date.now(); pumpEnvQueue()
-  } catch (e: any) {
-    job.status = 'error'; job.error = String(e?.message || e).slice(0, 300); job.finishedAt = Date.now(); pumpEnvQueue()
-  }
-}
-
 /** Git Bash 安装（★1010-D，已定案 A 轻量路线）：**PortableGit** 自解压包（官方绿色包，含 usr/bin/bash.exe）
  *  → <envDir>/gitbash。不装系统、不要管理员、卸载=删文件夹。版本钉在 GITBASH_VER（升级改这一处）。
  *  ⚠️ 实测坑（1010-D 二轮）：**MinGit 标准包不含 bash.exe**（"无 POSIX 工具"精简版，usr/bin 只有 git.exe）——
@@ -19175,6 +19169,7 @@ async function runEmbedInstall(job: EnvJobState): Promise<void> {
     job.phase = '检查 Python 运行环境'
     let py = await findPy()
     if (!py) {
+      if (process.platform !== 'win32') throw new Error('未找到 Python 3，请先安装 Python 3 后重试')
       job.log.push('未找到 Python，先用 winget 安装 Python 3.13 …')
       const winget = await resolveWingetAsync()
       if (!winget) throw new Error('未检测到 Python，且 winget（应用安装程序）不可用，无法自动安装')
@@ -19194,7 +19189,7 @@ async function runEmbedInstall(job: EnvJobState): Promise<void> {
       const r = await runEnvStep(job, py, ['-m', 'venv', venv], { phase: '创建独立运行环境' })
       if (r.code !== 0) throw new Error('创建 Python 虚拟环境失败（见日志末尾）')
     }
-    if (!pathPresent(vpy)) throw new Error('虚拟环境创建后未找到 python.exe')
+    if (!pathPresent(vpy)) throw new Error('虚拟环境创建后未找到 Python')
 
     let pipOk = false
     /* ★1014f：pip 的**国外源**（pypi.org）带上系统代理；清华镜像保持直连（国内镜像塞代理反而可能绕远）。
@@ -19212,24 +19207,38 @@ async function runEmbedInstall(job: EnvJobState): Promise<void> {
     }
     if (!pipOk) throw new Error('依赖安装失败（已试清华源与官方源，见日志末尾）')
 
+    job.stage = 'download'
+    job.phase = '下载记忆检索模型'
+    job.totalBytes = EMBED_ARCHIVE.size
+    job.log.push('模型源：' + new URL(job.downloadSource!).hostname)
+    const archive = await downloadEnvAsset(job.downloadSource!, path.join(dir, 'downloads'), EMBED_ARCHIVE, bytes => {
+      job.bytes = bytes
+      job.percent = Math.floor(bytes * 100 / EMBED_ARCHIVE.size)
+    })
+    const modelDir = path.join(dir, EMBED_DIRECTORY)
+    const stage = await fs.promises.mkdtemp(path.join(dir, '.embed-'))
+    job.stage = 'install'
     job.percent = -1
-    /* ★1122：模型下载端点也**远程可配**（默认 hf-mirror 国内镜像） */
-    const hfEndpoint = (await loadEnvSources()).embedHfEndpoint || DEFAULT_SOURCES.embedHfEndpoint
-    const code = "import os;os.environ.setdefault('HF_ENDPOINT','" + hfEndpoint + "');from sentence_transformers import SentenceTransformer;SentenceTransformer('BAAI/bge-small-zh-v1.5');print('NiusDream-EMBED-OK')"
-    const r4 = await runEnvStep(job, vpy, ['-c', code], { phase: '下载语义模型 bge-small-zh-v1.5', timeoutMs: 45 * 60 * 1000 })
-    if (r4.code !== 0) throw new Error('语义模型下载失败（端点 ' + hfEndpoint + '，见日志末尾）')
-
-    fs.writeFileSync(memoryVenvMarker(), new Date().toISOString(), 'utf8')
-    markEnvInstalled('embed', 'venv')   // ★ 0921d：来源标记（env.status 据此标 source=nis）
-    // 装完立刻热接上：重解析 Python + 重启记忆桥（用户不用重启应用就能导出/写记忆）
     try {
-      resetMemoryPython()
-      memoryBridge.stop()
-      process.env.NIS_ENV_DIR = envInstallDir()
-      memoryBridge.start()
-      const ok = await memoryBridge.waitReady(120000)
-      job.log.push(ok ? '记忆桥已用新环境重启，语义检索可用' : '记忆桥已重启，但 120s 内未就绪（看日志排查）')
-    } catch { /* 桥重启失败不影响安装结果本身 */ }
+      const unpack = await runEnvStep(job, tarExe(), ['-xzf', archive, '-C', stage], { phase: '解压模型' })
+      if (unpack.code !== 0) throw new Error('模型解压失败（见日志末尾）')
+      const code = "import sys; from sentence_transformers import SentenceTransformer; v = SentenceTransformer(sys.argv[1], local_files_only=True).encode('中文检索测试'); assert len(v) == 512"
+      const probe = await runEnvStep(job, vpy, ['-c', code, stage], { phase: '验证模型离线编码' })
+      if (probe.code !== 0) throw new Error('模型离线编码失败（见日志末尾）')
+      await fs.promises.rm(modelDir, { recursive: true, force: true })
+      await fs.promises.rename(stage, modelDir)
+      await fs.promises.unlink(archive)
+    } finally {
+      await fs.promises.rm(stage, { recursive: true, force: true })
+    }
+
+    resetMemoryPython()
+    memoryBridge.stop()
+    process.env.NIS_ENV_DIR = envInstallDir()
+    memoryBridge.start()
+    if (!await memoryBridge.waitReady(120000)) throw new Error('模型编码通过，但记忆桥未就绪（见日志）')
+    fs.writeFileSync(memoryVenvMarker(), new Date().toISOString(), 'utf8')
+    markEnvInstalled('embed', 'venv')
     job.status = 'done'; job.percent = 100; job.stage = 'done'; job.phase = '完成'; job.finishedAt = Date.now(); pumpEnvQueue()
   } catch (e: any) {
     job.status = 'error'; job.error = String(e?.message || e).slice(0, 300); job.finishedAt = Date.now(); pumpEnvQueue()
@@ -19332,6 +19341,7 @@ async function clipFetchImage(url: string, workDir?: string): Promise<{ ok: bool
  *  前端同样会隐藏入口（不可用就藏），这里是后端兜底（防手滑 / 旧前端）。 */
 function envUninstallStart(envId: string): { ok: boolean; jobId?: string; error?: string } {
   if (!ENV_IDS.includes(envId)) return { ok: false, error: '未知环境项' }
+  if (envId === 'npm') return { ok: false, error: 'npm 随应用提供，不支持卸载' }
   const running = [...envJobs.values()].find((j) => j.status === 'running')
   if (running) return { ok: false, error: '已有任务进行中（' + running.envId + '）' }
   /* ── 0921d 来源护栏 ── */
@@ -19340,18 +19350,6 @@ function envUninstallStart(envId: string): { ok: boolean; jobId?: string; error?
   }
   const job = newEnvJob(envId)
   void (async () => {
-    if (envId === 'npm') {
-      try {
-        const npmDir = path.join(envInstallDir(), 'npm')
-        fs.rmSync(npmDir, { recursive: true, force: true })
-        job.log.push('已删除 ' + npmDir)
-        unmarkEnvInstalled('npm')   // ★ 0921d：卸干净了就把来源标记抹掉
-        job.status = 'done'; job.percent = 100; job.finishedAt = Date.now()
-      } catch (e: any) {
-        job.status = 'error'; job.error = String(e?.message || e).slice(0, 200); job.finishedAt = Date.now()
-      }
-      return
-    }
     if (envId === 'gitbash') {
       try {
         const bashDir = path.join(envInstallDir(), 'gitbash')
@@ -19367,6 +19365,7 @@ function envUninstallStart(envId: string): { ok: boolean; jobId?: string; error?
     }
     if (envId === 'embed') {
       try {
+        fs.rmSync(path.join(envInstallDir(), EMBED_DIRECTORY), { recursive: true, force: true })
         fs.rmSync(memoryVenvDir(), { recursive: true, force: true })
         job.log.push('已删除 ' + memoryVenvDir())
         unmarkEnvInstalled('embed')   // ★ 0921d：卸干净了就把来源标记抹掉
@@ -23727,8 +23726,9 @@ function handleAgentEvent(sessionId: string, event: AgentEvent, agent?: Agent, p
           userTurnIndex = userCount
         }
         /* ★1023y：turnIndex/turnId 放在**事件信封**上（不进 DSHMessage，避免污染落盘结构）。 */
-        const images = imageUrlsOf(msg.content)
-        const echo = { ...dshMsg, content: [{ type: 'text', text }], ...(images.length ? { images } : {}) }
+        const prompt = userPromptOf({ ...dshMsg, content: msg.content })
+        confirmPromptAdmission(sessionId, id, 'started')
+        const echo = { ...dshMsg, content: [{ type: 'text', text: prompt.text }], ...(prompt.images ? { images: prompt.images } : {}) }
         broadcastMux(sessionId, { type: 'session/event', sessionId, event: { type: 'message_added', message: echo, turnIndex: userTurnIndex, turnId: id, ord: turnOrdOfOpeningId(sessionId, id) }, expectFinal: true })
         break
       }
@@ -26632,7 +26632,7 @@ function startMainTurn(session: SessionView, source: SidebarTurnSource | undefin
 }
 
 /** Bind the accepted native prompt to its own agent_start, not the earlier queue admission. */
-async function promptMainAgent(sessionId: string, session: SessionView, agent: Agent, text: string, images: ImageContent[] | undefined, source: SidebarTurnSource, input?: MemberInput, teamAttempt?: TeamReturnAttempt, v2?: TeamV2Turn): Promise<void> {
+async function promptMainAgent(sessionId: string, session: SessionView, agent: Agent, text: string, images: ImageContent[] | undefined, source: SidebarTurnSource, input?: MemberInput, teamAttempt?: TeamReturnAttempt, v2?: TeamV2Turn, userPromptId?: string): Promise<void> {
   if (v2 && (sessionAgentBusy(sessionId) || queueSnapshot(sessionId).length || pendingUserRpcId.has(sessionId))) {
     throw new Error('V2 member session is occupied')
   }
@@ -26693,13 +26693,15 @@ async function promptMainAgent(sessionId: string, session: SessionView, agent: A
     pushPendingUserRpcId(sessionId, v2.id)
   }
   try {
+    if (userPromptId) pushPendingUserRpcId(sessionId, userPromptId)
     await memberActivityBridge.native(agent, input, () => payload ? agent.prompt(payload) : agent.prompt(text, images))
   } finally {
     offV2?.()
     /* ★第十三轮：这一轮结束 = 身份解绑点（按 attemptId 校验，迟到解绑不抢新单的绑定）。
        之后这一会话里再起的进程不再属于这条 attempt —— 它已经结算/中断，归属由账本事实决定。 */
     if (v2) unbindTeamAttempt(sessionId, v2.attempt.attemptId)
-    if (v2 && pendingUserRpcId.get(sessionId) === v2.id) pendingUserRpcId.delete(sessionId)
+    const ownId = v2?.id ?? userPromptId
+    if (ownId && pendingUserRpcId.get(sessionId) === ownId) pendingUserRpcId.delete(sessionId)
     if (nativeSidebarStarts.get(agent) === start) nativeSidebarStarts.delete(agent)
     for (const attempt of merged) {
       if (attempt.batch.attempt === attempt) delete attempt.batch.attempt
@@ -26741,7 +26743,129 @@ function endTurnState(sessionId: string, session: any): void {
 
 
 
-export async function runPromptCore(sessionId: string, p: Record<string, unknown>, noticeReason?: NoticeMeta['reason']): Promise<{ ok: boolean; rebuilt?: boolean; queued?: boolean; queuePosition?: number; queueLength?: number; turnFailed?: boolean; error?: string }> {
+type PromptReceipt = { accepted: true; clientMessageId: string; state: 'started' | 'queued' }
+// One outstanding admission per session. Once settled, only the real queue/history own the ID.
+const promptAdmissions = new Map<string, { id: string; receipt: Promise<PromptReceipt>; accept: (state: PromptReceipt['state']) => void }>()
+
+function confirmPromptAdmission(sessionId: string, id: string, state: PromptReceipt['state']): void {
+  const admission = promptAdmissions.get(sessionId)
+  if (admission?.id === id) admission.accept(state)
+}
+
+async function submitSessionPrompt(sessionId: string, p: Record<string, unknown>): Promise<PromptReceipt> {
+  if (!sessionId) throw new Error('sessionId required')
+  if (typeof p?.message !== 'string' || !p.message.trim()) throw new Error('message required')
+  const id = String(p.rpcId || p.clientMessageId || crypto.randomUUID())
+  for (let current = promptAdmissions.get(sessionId); current; current = promptAdmissions.get(sessionId)) {
+    if (current.id === id) return current.receipt
+    // A previous request's rejection does not decide the next request.
+    await current.receipt.then(() => undefined, () => undefined)
+  }
+  const previous = promptDupReason(sessionId, id)
+  if (previous === 'landed' || previous === 'queued') return { accepted: true, clientMessageId: id, state: previous === 'queued' ? 'queued' : 'started' }
+  if (previous === 'running') throw new Error('这条消息仍在接纳中，尚未确认。')
+  const { promise: receipt, resolve, reject } = Promise.withResolvers<PromptReceipt>()
+  const admission = {
+    id, receipt,
+    accept: (state: PromptReceipt['state']) => {
+      promptAdmissions.delete(sessionId)
+      resolve({ accepted: true, clientMessageId: id, state })
+    },
+  }
+  promptAdmissions.set(sessionId, admission)
+  void executeSessionPrompt(sessionId, { ...p, clientMessageId: id }, id).then(result => {
+    if (promptAdmissions.get(sessionId) !== admission) return
+    if (result?.queued) admission.accept('queued')
+    else throw new Error(result?.error || '消息未被接纳')
+  }).catch(error => {
+    if (promptAdmissions.get(sessionId) === admission) {
+      promptAdmissions.delete(sessionId)
+      reject(error)
+    } else {
+      const message = humanizeUserFacingError(error instanceof Error ? error.message : String(error))
+      sessionLog(sessionId, 'error', 'lifecycle', message, { rpcId: id })
+      broadcastMux(sessionId, { type: 'session/projection', sessionId, key: 'session-notice', seq: Date.now(), value: { text: message } })
+    }
+  })
+  return receipt
+}
+
+async function executeSessionPrompt(sessionId: string, p: Record<string, unknown>, id: string) {
+  /* ★1205（结构性修）：**编辑重发 = 截断 + 起新轮，在同一次请求里完成**。
+     以前前端先发 session.deleteTurn、再发 session.prompt —— 两个请求中间有窗口：
+     删成功了但发送失败 ⇒ 原消息已经没了（实测：只剩一条红色失败条，内容回不来）。
+     现在截断由后端在这一条请求里做：截断校验不过就抛错、历史一字不动；
+     校验过了才开始这一轮（语义与「从这条重来」完全一致）。
+     ⚠️ 幂等检查（上面 promptDupReason）必须在截断**之前** —— 同一 rpcId 重投时不能再切一次。 */
+  const _editTurn = Number((p as any)?.editTurnIndex)
+  if (Number.isInteger(_editTurn) && _editTurn >= 1) {
+    const _plan = planTurnCut(sessionId, _editTurn, { includeUser: true, deleteAfter: true })
+    const _removed = applyTurnCut(sessionId, _plan, _editTurn, true)
+    sessionLog(sessionId, 'info', 'lifecycle', '编辑重发：先截断第 #' + _editTurn + ' 轮及之后（移除 ' + _removed + ' 条），再起新一轮')
+  }
+
+  // 0909⑦：队列自动续发统一挂在 agent_end 的 waitForIdle 回调（唯一触发点，防双 flush 竞态）；
+  // 手动发送路径不再重复 flush——flush 那条自己结束时同样会经 agent_end→waitForIdle 链式续发。
+  /* ══ ★f3（修正 x3 挂错入口）+ ★f4（需求回退通知）：成员私聊的**状态收尾**挂在这里 ══
+     病因（主审实测）：前端成员窗口**根本不调** `session.memberSay`。
+     `MemberChatView.vue` 只调 `session.ensureMemberDm` 拿到成员会话 id，然后把那个 id
+     交给普通 `ChatInterface` 发消息 ⇒ 走的是**这一条** `session.prompt`。
+     ⇒ x3 写在 `memberSay` 里的逻辑一次都不会执行（死代码）。逻辑本身对，只是挂错了门。
+
+     ★f4（需求）：**"私聊结束告知主 agent"整条链路已回退**。
+     老板原话："用户私聊成员，就不要给提示了，需要你知道的话用户自己来说一声就行"。
+     实测问题：私聊完主对话凭空冒一条蓝色用户气泡（【成员私聊】…），还触发一整轮主 agent 自动回复
+     ⇒ 用户没说话、主对话自己动，纯噪音。
+     所以这里**只剩状态收尾**（面板要显示"工作中→完成"），不再往主会话注入任何消息。
+
+     **为什么用这里的 `await` 当"这一轮结束"的判据**（而不是 agent_end）：
+       · `runPromptCore` 只有在**这一轮真的跑完**时才 resolve；忙/排队时返回 `{queued:true}` 并立刻返回。
+         所以：非 queued ⇒ await 返回 = 真结束；queued ⇒ 用 `waitSessionAgentIdle` 等空闲。
+       · agent_end 那条路区分不了"派活轮"与"用户私聊轮"（派活也走 agent_end）。
+         本入口天然只有**用户在成员窗口里发话**才会进来（派活走 `runMemberTurn` → 另一条），
+         ⇒ 不需要任何标记，入口本身就是最准的判据。
+
+     ⚠️ 判据用 `memberStore.isMemberSession`（与 approvalGate 同源），不另写一份。
+     ⚠️ 收尾（running → 终态）全在 finally，绝不留 running 僵尸（c1 那类老坑）。 */
+  const _ps: any = sessions.get(sessionId)
+  if (memberStore.isMemberSession(_ps)) {
+    const _pParent = String(_ps.parentSessionId || '')
+    const _pMid = String(_ps.memberId || '')
+    /* 成员会话的已读标记由它自己的会话管（`_ps` 上没有 memberStates —— 那是父会话的字段，
+       这里不越权去改父会话的对象；父会话的 unread 由 `blackboard.read`/`markMemberRead` 收口）。 */
+    try { setMemberState(_pParent, _pMid, 'running') } catch (e) { console.warn('[成员] 私聊置运行态失败:', String((e as Error)?.message || e)) }
+    let _pEnding: 'done' | 'error' | 'interrupted' = 'done'
+    let _pErr = ''
+    let _pRes: any = null
+    try {
+      setMemberPromptInput(sessionId, p as Record<string, unknown>, { turnId: crypto.randomUUID(), kind: 'private' })
+      _pRes = await runPromptCore(sessionId, p, undefined, id)
+      if (_pRes?.queued) {
+        confirmPromptAdmission(sessionId, id, 'queued')
+        sessionLog(sessionId, 'info', 'session', `[成员] 私聊已排队（${_pMid}，前面还有 ${Number(_pRes.queuePosition ?? _pRes.queuePos ?? 0) || 0} 条）——等它真跑完再收尾`)
+        const _idle = await waitSessionAgentIdle(sessionId)
+        if (!_idle) { _pEnding = 'interrupted'; _pErr = '等成员会话空闲超时（10 分钟）——不确定这一轮是否已跑完' }
+      }
+      if (_pEnding === 'done') {
+        if (_pRes && _pRes.ok === false) { _pEnding = 'error'; _pErr = String(_pRes.error || '这一轮被拒绝（ok=false）') }
+        else if (_pRes && _pRes.turnFailed) { _pEnding = 'error'; _pErr = String(_pRes.error || '这一轮以失败收尾') }
+      }
+    } catch (e: any) {
+      _pEnding = 'error'
+      _pErr = String(e?.message || e)
+      throw e
+    } finally {
+      try { setMemberState(_pParent, _pMid, _pEnding, { unread: true }) } catch { /* ignore */ }
+      if (_pEnding !== 'done') {
+        sessionLog(_pParent, 'error', 'session', `[成员] 私聊${_pEnding === 'interrupted' ? '中断' : '失败'}（${_pMid}）：${_pErr.slice(0, 200)}`)
+      }
+    }
+    return _pRes
+  }
+  return runPromptCore(sessionId, p, undefined, id)
+}
+
+export async function runPromptCore(sessionId: string, p: Record<string, unknown>, noticeReason?: NoticeMeta['reason'], userPromptId?: string): Promise<{ ok: boolean; rebuilt?: boolean; queued?: boolean; queuePosition?: number; queueLength?: number; turnFailed?: boolean; error?: string }> {
   const session = sessions.get(sessionId)
   if (!session) throw new Error('session not found')
   if ((session as any).importReview?.historyOnly) throw new Error('这是导入的历史副本，不执行旧对话。请新建会话并手动复制所需内容。')
@@ -27200,7 +27324,7 @@ export async function runPromptCore(sessionId: string, p: Record<string, unknown
     /* ★1010 P0：外部流 ACP 分流开关 —— 缺省走 ACP 路径（ext-stream 内嵌）；
        回滚红线：NIS_EXT_ACP === 'off' 时回旧 codex exec 路径（runExternalTurn），两路并存。 */
     const _extRun = process.env.NIS_EXT_ACP === 'off' ? runExternalTurn : runExternalTurnAcp
-    await memberActivityBridge.external(activityInput, started => _extRun(sessionId, finalMessage, sidebarSource, typeof (m as any)?.model_id === 'string' ? String((m as any).model_id) : undefined, started))
+    await memberActivityBridge.external(activityInput, started => _extRun(sessionId, finalMessage, sidebarSource, typeof (m as any)?.model_id === 'string' ? String((m as any).model_id) : undefined, started, userPromptId))
     return { ok: true, ...(turnLevelFailure(sessionId) || {}) }
   }
 
@@ -27266,7 +27390,7 @@ export async function runPromptCore(sessionId: string, p: Record<string, unknown
     /* ★1130：同下面那条 —— 注入身份在真正发送这一刻才登记回来（见 `enqueueBusyPrompt` 的解释） */
     if ((p as any).__inject) pushInjectMeta(sessionId, (p as any).__inject as InjectMeta)
     try {
-      await promptMainAgent(sessionId, session, freshAgent, finalMessage, images, sidebarSource, activityInput, teamAttempt, v2)
+      await promptMainAgent(sessionId, session, freshAgent, finalMessage, images, sidebarSource, activityInput, teamAttempt, v2, userPromptId)
     } catch (e) {
       if (teamAttempt || v2) throw e
       /* ★0927 P0-1：裸错一律不许当产品错误漏给用户；忙时把消息抢救进队列 */
@@ -27286,7 +27410,7 @@ export async function runPromptCore(sessionId: string, p: Record<string, unknown
      登记点放在这里而不是入队处：入队到真正发出可能隔几十分钟，中间任何一轮都可能抢走这份 meta。 */
   if ((p as any).__inject) pushInjectMeta(sessionId, (p as any).__inject as InjectMeta)
   try {
-    await promptMainAgent(sessionId, session, agent, finalMessage, images, sidebarSource, activityInput, teamAttempt, v2)
+    await promptMainAgent(sessionId, session, agent, finalMessage, images, sidebarSource, activityInput, teamAttempt, v2, userPromptId)
   } catch (e) {
     if (teamAttempt || v2) throw e
     /* ★0927 P0-1：上面的忙检查与本调用之间仍有窄竞态（同刻两条都过检查）→ 这里兜住 pi 的裸抛，
@@ -27389,7 +27513,19 @@ function closeOutExternalDelivery(sessionId: string, rawBody: string): void {
   })()
 }
 
-async function runExternalTurn(sessionId: string, prompt: string, sidebarSource: SidebarTurnSource, hintModel?: string, activityStarted?: () => void): Promise<{ ok: boolean }> {
+function acceptExternalUserPrompt(session: SessionView, prompt: string, timestamp: number, userPromptId?: string): void {
+  const id = userPromptId ?? (takePendingUserRpcId(session.id) || crypto.randomUUID())
+  const user = { id, role: 'user' as const, content: [{ type: 'text' as const, text: prompt }], timestamp }
+  ;((session as any).transcript ||= []).push(user)
+  const message = { ...user, expectFinal: true }
+  session.messages.push(message)
+  schedulePersist(session.id)
+  const position = committedTurnPositionOf(session.id, id)
+  confirmPromptAdmission(session.id, id, 'started')
+  broadcastMux(session.id, { type: 'session/event', sessionId: session.id, event: { type: 'message_added', message, turnId: id, turnIndex: position?.turnIndex, ord: position?.ord }, expectFinal: true })
+}
+
+async function runExternalTurn(sessionId: string, prompt: string, sidebarSource: SidebarTurnSource, hintModel?: string, activityStarted?: () => void, userPromptId?: string): Promise<{ ok: boolean }> {
   const session = sessions.get(sessionId)
   if (!session) throw new Error('session not found')
   if ((session as any).importReview?.historyOnly) throw new Error('导入历史副本不能恢复外部进程，请新建会话')
@@ -27457,10 +27593,7 @@ async function runExternalTurn(sessionId: string, prompt: string, sidebarSource:
   broadcastMux(sessionId, statusFrame(sessionId, { mainRunning: true }))
   broadcastHost({ type: 'host/session-status', sessionId, running: true })
   sessionLog(sessionId, 'info', 'lifecycle', `外部轮开始（引擎 codex，模型来源 ${modelSource}，model=${model || '默认'}）`)
-  const userPi = { role: 'user', content: [{ type: 'text', text: prompt }], timestamp: ts0 }
-  ;((session as any).transcript ||= []).push(userPi)
-  session.messages.push({ id: crypto.randomUUID(), role: 'user', content: [{ type: 'text', text: prompt }], timestamp: ts0, expectFinal: true } as any)
-  schedulePersist()
+  acceptExternalUserPrompt(session, prompt, ts0, userPromptId)
 
   // ── 事件合成（借 agent-event 通道贴显） ──
   broadcastAgentEvent(sessionId, { type: 'message_start', message: { role: 'assistant', content: [], timestamp: Date.now(), model: modelTag } } as unknown as AgentEvent)
@@ -27592,7 +27725,7 @@ async function runExternalTurn(sessionId: string, prompt: string, sidebarSource:
  *      （标题生成/IM 回推/会话摘要靠它）。usage 记账用收轮真值（含 thoughtTokens）。
  * 回滚红线：NIS_EXT_ACP === 'off' 时分流点走旧 runExternalTurn（见 runPromptCore 内分流）。
  */
-async function runExternalTurnAcp(sessionId: string, prompt: string, sidebarSource: SidebarTurnSource, hintModel?: string, activityStarted?: () => void): Promise<{ ok: boolean }> {
+async function runExternalTurnAcp(sessionId: string, prompt: string, sidebarSource: SidebarTurnSource, hintModel?: string, activityStarted?: () => void, userPromptId?: string): Promise<{ ok: boolean }> {
   const session = sessions.get(sessionId)
   if (!session) throw new Error('session not found')
   if ((session as any).importReview?.historyOnly) throw new Error('导入历史副本不能恢复外部进程，请新建会话')
@@ -27670,10 +27803,7 @@ async function runExternalTurnAcp(sessionId: string, prompt: string, sidebarSour
       try { sessionLog(sessionId, 'info', 'memory', `外部轮召回命中：记忆 ${(ctx.match(/mem_[0-9a-z]+/gi) || []).length} 条 / 知识 ${(ctx.match(/kb_[0-9a-z]+/gi) || []).length} 条（本次命中）`) } catch { /* ignore */ }
     }
   } catch { /* 召回失败零打扰 */ }
-  const userPi = { role: 'user', content: [{ type: 'text', text: prompt }], timestamp: ts0 }
-  ;((session as any).transcript ||= []).push(userPi)
-  session.messages.push({ id: crypto.randomUUID(), role: 'user', content: [{ type: 'text', text: prompt }], timestamp: ts0, expectFinal: true } as any)
-  schedulePersist()
+  acceptExternalUserPrompt(session, prompt, ts0, userPromptId)
 
   // ── 事件源：ACP PartEvent → extTranscript + ext-stream 帧（契约形状，原序逐条） ──
   const ext: PartEvent[] = (((session as any).extTranscript ||= []) as PartEvent[])
@@ -28522,7 +28652,18 @@ async function dispatchMethod(method: string, payload: unknown): Promise<unknown
         }
         if (typeof p.workDir !== 'string' || !path.isAbsolute(p.workDir)) throw new Error('团队 V2 需明确指定绝对工作区路径')
       }
-      const session = createSession(
+      // A draft's first-send ID names one session in the existing store, including across restart.
+      const firstMessageId = p?.firstMessageId
+      if (firstMessageId !== undefined && (typeof firstMessageId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(firstMessageId))) {
+        throw new Error('invalid firstMessageId')
+      }
+      let id: string | undefined
+      if (typeof firstMessageId === 'string') {
+        const h = createHash('sha256').update('session.create:first-message:').update(firstMessageId).digest('hex')
+        id = `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`
+      }
+      const existing = id ? sessions.get(id) : undefined
+      const session = existing ?? createSession(
         p?.title as string | undefined,
         p?.workDir as string | undefined,
         p?.presetId as string | undefined,
@@ -28530,16 +28671,21 @@ async function dispatchMethod(method: string, payload: unknown): Promise<unknown
         p?.teamId as string | undefined,
         undefined,
         p?.projectId as string | undefined,
+        { id },
       )
-      if (teamId) {
+      if (!existing && teamId) {
         if (!session.workDir || !fs.statSync(session.workDir).isDirectory()) {
           sessions.delete(session.id)
           throw new Error('团队 V2 工作区没有创建成功')
         }
         attachTeamV2Pilot(session.id)
       }
-      broadcastHost({ type: 'host/session-added', sessionId: session.id, blank: true, cwd: session.workDir ?? process.cwd() })
-      return { sessionId: session.id, title: session.title, workDir: session.workDir, presetId: session.presetId, teamId: session.teamId, projectId: session.projectId, teamRuntime: teamId ? 'v2' : undefined }
+      if (!existing && id) {
+        try { sessionStore.commitSync(session.id) }
+        catch (error) { sessions.delete(session.id); throw error }
+      }
+      if (!existing) broadcastHost({ type: 'host/session-added', sessionId: session.id, blank: true, cwd: session.workDir ?? process.cwd() })
+      return { sessionId: session.id, createdAt: session.createdAt, title: session.title, workDir: session.workDir, presetId: session.presetId, teamId: session.teamId, projectId: session.projectId, teamRuntime: session.teamId ? 'v2' : undefined }
     }
 
     /* ★c1：把当前「默认 AGENT.md」**覆盖**写入该会话工作区（设置里改完、想推给**已有会话**时用）。
@@ -29007,14 +29153,7 @@ async function dispatchMethod(method: string, payload: unknown): Promise<unknown
                 out.push(cur)
                 continue
               }
-              /* ★1030r-fix：用户附图随 prompt 下发（两种内存/磁盘形态都认，见 `imageUrlsOf` 注释）。 */
-              const _imgs = imageUrlsOf(m.content)
-              /* ★1205-阶段2：新消息落盘已是多段结构 ⇒ `text` 从这里**还原**成带标记的串（老渲染零改动），
-                 同时把 segments 一起给出去（新渲染用）。老消息没有多段结构 ⇒ 仍按原文的标记切。 */
-              const _segsC = contentToSegments(m.content)
-              const _ptxt = _segsC ? segsToMarkedText(_segsC) : stripInjectedLines(txt)
-              const _psegs = _segsC || splitImageMarkerSegments(_ptxt)
-              cur = { turnId: String(m.id || `u:${i}`), from: i, to: i + 1, ord: _turnOrdAt.get(i) || 0, prompt: { text: _ptxt, time: Number(m.timestamp) || 0, id: String(m.id || ''), ...(_imgs.length ? { images: _imgs } : {}), ...(_psegs.some(s => s.type === 'image') ? { segments: _psegs } : {}) }, blocks: [], model: '', kind: _kind, injected: false, turnIndex: userTurnNoAt.get(i) || 0 }
+              cur = { turnId: String(m.id || `u:${i}`), from: i, to: i + 1, ord: _turnOrdAt.get(i) || 0, prompt: userPromptOf(m), blocks: [], model: '', kind: _kind, injected: false, turnIndex: userTurnNoAt.get(i) || 0 }
               /* ★1022ai：这条 user 消息是**插话注入**的 ⇒ 打标，前端据此渲染「↳ 已引导」 */
               if (_steerSet.size && _steerSet.has(String(m.id || ''))) cur.steer = true
               out.push(cur)
@@ -29258,101 +29397,8 @@ async function dispatchMethod(method: string, payload: unknown): Promise<unknown
       }
     }
 
-    case 'session.prompt': {
-      if (!sessionId) throw new Error('sessionId required')
-      if (!p?.message) throw new Error('message required')
-      /* ★1124x：用户亲自发话不再需要"重置续跑额度"—— 自动续跑链已拆除，没有额度这回事了。 */
-      /* ★1020 S3.2：把前端带来的 rpcId 入队 —— 落盘时它会成为这条用户消息的**持久 id**（身份唯一）
-         ★1020 修（实测"卡的时候消息变成两条"）：前端直发路径传的字段是 `clientMessageId`，
-         这里原来只认 `rpcId` ⇒ take 不到 ⇒ 持久 id 回退随机值 ⇒
-         与乐观气泡的 `user:<cmid>:0` 对不上 ⇒ 回显时找不到 existing ⇒ **多建一条** = 两条。
-         两个字段都认（通道/定时任务用 rpcId，前端用 clientMessageId，语义相同）。 */
-      const _userRid = String((p as any)?.rpcId || (p as any)?.clientMessageId || '')
-      /* ★1127（**幂等**：同一个 rpcId 只处理一次）——
-         实测（老板 11-26 远程手机）：同一条消息被投递两次（16:58:06 / 16:59:44，**同一个 rpcId**），
-         后端把它当两条独立消息 ⇒ 落两条 user 消息、开两轮，还造出两个 turnId 相同的轮
-         （前端 turnId 唯一性被打破 ⇒ Vue key 撞车）。判据见 `promptDupReason`（三处真实数据，无新账本）。
-         命中就如实回 `{ ok:true, value:{ deduped:true } }`：前端不会当失败，也不再开新一轮。
-         **这是幂等，不是兜底** —— 拒绝的是"同一件事做第二遍"，不掩盖任何错误。 */
-      if (_userRid) {
-        const _dup = promptDupReason(sessionId, _userRid)
-        if (_dup) {
-          sessionLog(sessionId, 'warn', 'lifecycle', `[幂等] 同一 rpcId 重复投递已拒绝：${_userRid.slice(0, 12)}（${_dup}）—— 不再开新一轮`, { rpcId: _userRid, where: _dup })
-          return { ok: true, value: { deduped: true, where: _dup } }
-        }
-      }
-      if (_userRid) pushPendingUserRpcId(sessionId, _userRid)
-      /* ★1205（结构性修）：**编辑重发 = 截断 + 起新轮，在同一次请求里完成**。
-         以前前端先发 session.deleteTurn、再发 session.prompt —— 两个请求中间有窗口：
-         删成功了但发送失败 ⇒ 原消息已经没了（实测：只剩一条红色失败条，内容回不来）。
-         现在截断由后端在这一条请求里做：截断校验不过就抛错、历史一字不动；
-         校验过了才开始这一轮（语义与「从这条重来」完全一致）。
-         ⚠️ 幂等检查（上面 promptDupReason）必须在截断**之前** —— 同一 rpcId 重投时不能再切一次。 */
-      const _editTurn = Number((p as any)?.editTurnIndex)
-      if (Number.isInteger(_editTurn) && _editTurn >= 1) {
-        const _plan = planTurnCut(sessionId, _editTurn, { includeUser: true, deleteAfter: true })
-        const _removed = applyTurnCut(sessionId, _plan, _editTurn, true)
-        sessionLog(sessionId, 'info', 'lifecycle', '编辑重发：先截断第 #' + _editTurn + ' 轮及之后（移除 ' + _removed + ' 条），再起新一轮')
-      }
-
-      // 0909⑦：队列自动续发统一挂在 agent_end 的 waitForIdle 回调（唯一触发点，防双 flush 竞态）；
-      // 手动发送路径不再重复 flush——flush 那条自己结束时同样会经 agent_end→waitForIdle 链式续发。
-      /* ══ ★f3（修正 x3 挂错入口）+ ★f4（需求回退通知）：成员私聊的**状态收尾**挂在这里 ══
-         病因（主审实测）：前端成员窗口**根本不调** `session.memberSay`。
-         `MemberChatView.vue` 只调 `session.ensureMemberDm` 拿到成员会话 id，然后把那个 id
-         交给普通 `ChatInterface` 发消息 ⇒ 走的是**这一条** `session.prompt`。
-         ⇒ x3 写在 `memberSay` 里的逻辑一次都不会执行（死代码）。逻辑本身对，只是挂错了门。
-
-         ★f4（需求）：**"私聊结束告知主 agent"整条链路已回退**。
-         老板原话："用户私聊成员，就不要给提示了，需要你知道的话用户自己来说一声就行"。
-         实测问题：私聊完主对话凭空冒一条蓝色用户气泡（【成员私聊】…），还触发一整轮主 agent 自动回复
-         ⇒ 用户没说话、主对话自己动，纯噪音。
-         所以这里**只剩状态收尾**（面板要显示"工作中→完成"），不再往主会话注入任何消息。
-
-         **为什么用这里的 `await` 当"这一轮结束"的判据**（而不是 agent_end）：
-           · `runPromptCore` 只有在**这一轮真的跑完**时才 resolve；忙/排队时返回 `{queued:true}` 并立刻返回。
-             所以：非 queued ⇒ await 返回 = 真结束；queued ⇒ 用 `waitSessionAgentIdle` 等空闲。
-           · agent_end 那条路区分不了"派活轮"与"用户私聊轮"（派活也走 agent_end）。
-             本入口天然只有**用户在成员窗口里发话**才会进来（派活走 `runMemberTurn` → 另一条），
-             ⇒ 不需要任何标记，入口本身就是最准的判据。
-
-         ⚠️ 判据用 `memberStore.isMemberSession`（与 approvalGate 同源），不另写一份。
-         ⚠️ 收尾（running → 终态）全在 finally，绝不留 running 僵尸（c1 那类老坑）。 */
-      const _ps: any = sessions.get(sessionId)
-      if (memberStore.isMemberSession(_ps)) {
-        const _pParent = String(_ps.parentSessionId || '')
-        const _pMid = String(_ps.memberId || '')
-        /* 成员会话的已读标记由它自己的会话管（`_ps` 上没有 memberStates —— 那是父会话的字段，
-           这里不越权去改父会话的对象；父会话的 unread 由 `blackboard.read`/`markMemberRead` 收口）。 */
-        try { setMemberState(_pParent, _pMid, 'running') } catch (e) { console.warn('[成员] 私聊置运行态失败:', String((e as Error)?.message || e)) }
-        let _pEnding: 'done' | 'error' | 'interrupted' = 'done'
-        let _pErr = ''
-        let _pRes: any = null
-        try {
-          setMemberPromptInput(sessionId, p as Record<string, unknown>, { turnId: crypto.randomUUID(), kind: 'private' })
-          _pRes = await runPromptCore(sessionId, p as Record<string, unknown>)
-          if (_pRes && _pRes.queued === true) {
-            sessionLog(sessionId, 'info', 'session', `[成员] 私聊已排队（${_pMid}，前面还有 ${Number(_pRes.queuePosition ?? _pRes.queuePos ?? 0) || 0} 条）——等它真跑完再收尾`)
-            const _idle = await waitSessionAgentIdle(sessionId)
-            if (!_idle) { _pEnding = 'interrupted'; _pErr = '等成员会话空闲超时（10 分钟）——不确定这一轮是否已跑完' }
-          }
-          if (_pEnding === 'done') {
-            if (_pRes && _pRes.ok === false) { _pEnding = 'error'; _pErr = String(_pRes.error || '这一轮被拒绝（ok=false）') }
-            else if (_pRes && _pRes.turnFailed) { _pEnding = 'error'; _pErr = String(_pRes.error || '这一轮以失败收尾') }
-          }
-        } catch (e: any) {
-          _pEnding = 'error'
-          _pErr = String(e?.message || e)
-        } finally {
-          try { setMemberState(_pParent, _pMid, _pEnding, { unread: true }) } catch { /* ignore */ }
-          if (_pEnding !== 'done') {
-            sessionLog(_pParent, 'error', 'session', `[成员] 私聊${_pEnding === 'interrupted' ? '中断' : '失败'}（${_pMid}）：${_pErr.slice(0, 200)}`)
-          }
-        }
-        return _pRes
-      }
-      return await runPromptCore(sessionId, p as Record<string, unknown>)
-    }
+    case 'session.prompt':
+      return submitSessionPrompt(sessionId, p)
 
     // ── 0909⑦ 排队消息（队列）RPC：账本在后端（重启不丢/多窗口同一份），前端只做镜像渲染 ──
     case 'session.queue': {
@@ -32712,7 +32758,7 @@ const allowed = [
       return await envStatus()
 
     case 'env.install':
-      return envInstallStart(String(p?.id || ''))
+      return envInstallStart(String(p?.id || ''), typeof p?.source === 'string' ? p.source : undefined)
 
     case 'env.job':
       return envJobGet(String(p?.jobId || ''))

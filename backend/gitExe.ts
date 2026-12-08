@@ -37,18 +37,9 @@ export function gitExe(): string {
   return cached
 }
 
-/** npm 运行方式解析（★0930c）：本机 toolchain 只带 node.exe 不带 npm ⇒ 裸名恒 ENOENT。
- *  优先 NiusDream 软件环境目录装的 npm（<envDir>/npm，设置→软件环境一键安装），其次系统 Node 自带的；
- *  都没有返回 null（调用方明确提示"去装"，而不是硬跑报错）。
- *  统一用【应用自带 node + npm-cli.js】跑——npm.cmd 是批处理，Windows execFile 裸跑会 EINVAL。 */
+export const bundledNpmCli = path.join(import.meta.dirname, 'node_modules', 'npm', 'bin', 'npm-cli.js')
+
+/** MCP 安装和环境面板都使用随应用分发的固定 npm。 */
 export function npmCmd(): { bin: string; args: string[] } | null {
-  const pf = process.env.ProgramFiles || 'C:\\Program Files'
-  const envDir = path.join(DATA_ROOT, 'env')
-  for (const cli of [
-    path.join(envDir, 'npm', 'bin', 'npm-cli.js'),
-    path.join(pf, 'nodejs', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-  ]) {
-    try { fs.lstatSync(cli); return { bin: process.execPath, args: [cli] } } catch { /* try next */ }
-  }
-  return null
+  return fs.existsSync(bundledNpmCli) ? { bin: process.execPath, args: [bundledNpmCli] } : null
 }

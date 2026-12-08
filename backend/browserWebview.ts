@@ -114,18 +114,21 @@ export class WebviewCdpPage {
   private sessionId = ''
   private closeCbs: Array<() => void> = []
   private lastError = ''
+  /** ★1208c：事件监听是否已挂（自愈重跑 attachOnce 时不重复挂） */
+  private listenersBound = false
+  /** ★1208c：正在重连 —— 防止 attachOnce 内部的 cmd 再次触发重连（无限递归） */
+  private recovering = false
 
   constructor(private cdp: CdpBrowserClient, public readonly targetId: string) { }
 
   /** attach 到 target，拿到 sessionId（后续所有命令都带它） */
   async attach(): Promise<void> {
-    const r = await this.cdp.send('Target.attachToTarget', { targetId: this.targetId, flatten: true })
-    this.sessionId = String(r?.sessionId || '')
-    if (!this.sessionId) throw new Error('attachToTarget 没有返回 sessionId')
-    // 常用域先开，避免后续命令因未 enable 失败
-    await this.cmd('Runtime.enable').catch(() => { })
-    await this.cmd('Page.enable').catch(() => { })
-    /* target 被销毁时触发 close 回调（等价 Page 的 'close' 事件） */
+    await this.attachOnce()
+    /* target 被销毁时触发 close 回调（等价 Page 的 'close' 事件）。
+       ★1208c：监听器**只挂一次** —— 会话自愈会重跑 attachOnce，如果监听也跟着重挂，
+       每恢复一次就多一份回调（frameNavigated 越挂越多）。 */
+    if (this.listenersBound) return
+    this.listenersBound = true
     const offDestroy = this.cdp.on('Target.targetDestroyed', (p: any) => {
       if (String(p?.targetId) === this.targetId) { offDestroy(); this.fireClose() }
     })
@@ -136,6 +139,16 @@ export class WebviewCdpPage {
       const u = String(p?.frame?.url || '')
       if (u) this.currentUrl = u
     })
+  }
+
+  /** 只做"拿到 sessionId + 开常用域"，不挂事件监听（自愈时复用）。 */
+  private async attachOnce(): Promise<void> {
+    const r = await this.cdp.send('Target.attachToTarget', { targetId: this.targetId, flatten: true })
+    this.sessionId = String(r?.sessionId || '')
+    if (!this.sessionId) throw new Error('attachToTarget 没有返回 sessionId')
+    // 常用域先开，避免后续命令因未 enable 失败
+    await this.cmd('Runtime.enable').catch(() => { })
+    await this.cmd('Page.enable').catch(() => { })
     await this.refreshUrl().catch(() => { })
   }
 
@@ -144,8 +157,22 @@ export class WebviewCdpPage {
     this.closeCbs = []
   }
 
+  /** ★1208c：CDP 会话失效**自愈一次**（这不是兜底，是"连接断了就重连"，与 WS 重连同性质）。
+   *  实测现场（1207 16:02）：壳侧标签还在，后端却还攥着旧 sessionId ⇒ 每条命令都报
+   *  「Session not found」，人只能把浏览器视图关掉再打开一次。根因就是这里没有任何重连。
+   *  边界（写清，不装作全能）：
+   *   · 只在**会话失效**这一类错误上重试，别的错误原样抛；
+   *   · 只重试**一次**；重连后仍失败就如实抛出（附"已重连过"），不假装成功；
+   *   · target 本身被销毁的情况这里救不了 —— 那需要上层重新认领视图，错误照样抛出去。 */
   private cmd(method: string, params: Record<string, any> = {}): Promise<any> {
-    return this.cdp.send(method, params, this.sessionId)
+    return this.cdp.send(method, params, this.sessionId).catch(async (e: any) => {
+      const msg = String(e?.message || e)
+      if (this.recovering || !this.sessionId || !/session not found|no session with given id/i.test(msg)) throw e
+      console.warn(`[browserWebview] CDP 会话失效（target ${this.targetId.slice(0, 12)}），重新 attach 一次：${method}`)
+      this.recovering = true
+      try { await this.attachOnce() } finally { this.recovering = false }
+      return await this.cdp.send(method, params, this.sessionId)
+    })
   }
 
   /* ══ Page 形状的成员 ══════════════════════════════════════════════════ */

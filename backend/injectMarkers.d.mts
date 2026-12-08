@@ -13,7 +13,7 @@ export interface InjectMarker {
 export const INJECT_MARKERS: InjectMarker[]
 /** `INJECT_MARKERS` 的前缀数组（判定用） */
 export const INJECTED_USER_PREFIXES: string[]
-/** 剥掉行首的注入行；`[技能:x]` 标签**不剥** */
-export function stripInjectedLines(text: string): string
+/** 剥掉行首的注入行；keepSkillTag 只保留用户气泡里的技能标签。 */
+export function stripInjectedLines(text: string, options?: { keepSkillTag?: boolean }): string
 /** 这条消息是不是"系统注入的 user 消息"（= 不算真实轮） */
 export function isInjectedUserMsg(m: any): boolean

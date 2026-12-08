@@ -186,6 +186,12 @@ export function repairOrphans(messages) {
         })
       } else {
         out.push({
+          /* ★1208：block 形态**必须自带稳定 id**（原来没有 id）。
+             没有 id ⇒ sessionStore 只能按内容哈希认它，而这条的 timestamp 取 Date.now()、
+             每次读盘都不同 ⇒ 身份每次都变 ⇒ 「这条已经补过了」永远判不出来 ⇒ 反复补、反复整段重写
+             （实测把会话 d3ecd8b0 灌到 119 万条 / 608 MB）。
+             用 toolCallId 派生：同一次调用永远得到同一个 id，补过一次就永远是那一条。 */
+          id: `m:toolResult:${c.id}`,
           role: 'assistant',
           content: [{ type: 'tool_result', toolUseId: c.id, content: ORPHAN_TEXT, isError: true }],
         })

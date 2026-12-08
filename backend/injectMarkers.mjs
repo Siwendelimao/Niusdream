@@ -99,17 +99,18 @@ const TEXT_INJECT_RULES = [
   /^\[系统提示：[\s\S]*?\]\n*/,
   /* ★1124y：定时任务把「[定时任务「名字」· 每天 09:00] 」拼在 prompt 前面（server.ts 的 setTaskRunner） */
   /^\[定时任务「[^」]*」[^\]]*\]\s*/,
-  /* ★1124y：技能标记 `[技能:a,b] 用户正文` —— **只吃方括号本身**（后面的正文是用户原话，同一行！） */
-  /^\[技能:[^\]]*\]\s?/,
 ]
 
-/** 剥掉**行首**的注入行（只剥已知前缀，不贪婪 —— 下一行可能正是用户正文） */
-export function stripInjectedLines(text) {
+const SKILL_DISPLAY_MARK = /^\[技能:[^\]]*\]\s?/
+
+/** 剥掉行首的注入行；用户气泡可保留技能标签，不保留技能指令。 */
+export function stripInjectedLines(text, { keepSkillTag = false } = {}) {
   if (!text) return text
   let t = String(text)
   for (let i = 0; i < 12; i++) {   // 块变多了（记忆三块 + 锚点 + 验收 + 系统提示…）→ 上限给够
     let n = t
     for (const re of TEXT_INJECT_RULES) n = n.replace(re, '')
+    if (!keepSkillTag) n = n.replace(SKILL_DISPLAY_MARK, '')
     /* ★1133：**每轮都要清前导空行**。原来只在循环结束后清一次 —— 那么"吃完一个多行块留下 \n"之后，
        下一轮的 `^\[上下文\]` 因行首是 \n 而匹配不上，循环直接 break，后面的块就漏了
        （实测：验收块吃掉、[上下文] 剩 29 字漏出）。 */

@@ -77,7 +77,11 @@ def _ensure_embedding(force: bool = False):
     try:
         from core.memory.embedding import SentenceTransformerEmbedder
         from core.memory.vector_index import SqliteVectorIndex
-        provider = SentenceTransformerEmbedder("BAAI/bge-small-zh-v1.5")
+        model_dir = os.environ.get("NIS_EMBED_MODEL_DIR")
+        provider = SentenceTransformerEmbedder(
+            "BAAI/bge-small-zh-v1.5",
+            local_path=model_dir if model_dir and os.path.isdir(model_dir) else None,
+        )
         _embedding_provider = provider
         _retrieval_backend = SqliteVectorIndex(MEMORY_DB, provider.dimensions)
         if _embedding_failed_reason:

@@ -45,7 +45,7 @@
 
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 
 /* ════════════════════════════════════════════════════════════════════════════
  * 配置
@@ -235,6 +235,11 @@ interface SState {
   lastCompactAt: number
   fd: number | null
   pendingBytes: number
+  /** ★1208b：无 id 消息 → **已分配的永久身份**（键是内容哈希，只用来"认亲"）。
+   *  为什么需要它：同一批消息在一次落盘完成前会被 buildPlan 调很多次（200ms 一拍 + 大改立刷），
+   *  每次必须拿到同一个 UUID，否则每拍都在"分配新身份 → 整段重写"。
+   *  为什么不用持久化：写进文件的 `a` 行自带 id，重启回放直接读到，不需要重新分配。 */
+  assigned: Map<string, string>
   /** ★L9-c-part2：metaOnly touch（如 session.markRead 只改 lastReadAt）置位一次 ⇒
    *  下一拍 flushOne 跳过 verifyInPlace（只为一个数字把 65MB 会话全量对账一遍不值得）。
    *  用完即清；真实正文写入的 touch 不置位，照常校验。 */
@@ -344,9 +349,52 @@ function idSafe(id: string): boolean {
   return /^[A-Za-z0-9_-]{6,64}$/.test(id)
 }
 
-function idOf(m: any, i: number): string {
+/** ★1208：撞身份告警的节流时间戳（buildPlan 是每拍都跑的热路径，不能刷屏） */
+let dupWarnAt = 0
+
+/** 无 id 消息的**身份**：内容哈希，**绝不能用下标**。
+ *  ★1208（实测定死）：原实现 `` `\u0000anon${i}` `` 拿**数组下标**当身份。而孤儿修复（L4，
+ *  `orphanRepair.mjs`）会往历史**中间**补一条「结果未知」的消息 —— 一插进去，插入点之后所有
+ *  无 id 消息的下标全部 +1 ⇒ id 集体漂移 ⇒ `buildPlan` 求共同前缀时立刻断在插入点 ⇒
+ *  中段**整段 d+i 重写**；重写后消息更多、再漂移一次 ⇒ 每轮翻倍（指数）。
+ *  实测后果：会话 d3ecd8b0 单段 119 万条 / 608 MB、整会话 6.3 GB，后端堆涨到 4.5 GB 后 OOM。
+ *  内容哈希与位置无关：插入不同内容不会改变其它消息的身份，共同前缀保得住，增量才真是增量。
+ *  （timestamp 参与哈希，是为了区分"内容相同的两次独立发言"；正因为如此，孤儿补丁必须自带
+ *   稳定 id —— 它的 timestamp 是 Date.now()，进哈希就会天天变，见 orphanRepair.mjs。） */
+export function idOf(m: any, _i: number): string {
   if (m && typeof m.id === 'string' && m.id) return m.id
-  return `\u0000anon${i}`
+  const role = typeof m?.role === 'string' ? m.role : ''
+  const ts = Number.isFinite(Number(m?.timestamp)) ? String(m.timestamp) : ''
+  let body: string
+  try { body = JSON.stringify(m?.content ?? null) ?? '' } catch { body = String(m?.content ?? '') }
+  return `h:${sha1(`${role}\u0001${ts}\u0001${body}`).slice(0, 24)}`
+}
+
+/** ★1208b（正解：身份在**落盘时分配**，不再从位置或内容推导）。
+ *  · 有 id 的消息：用它自己的。
+ *  · 没有 id 的：先用内容哈希认出"这条以前写过没有"（与位置无关），
+ *    认不出 ⇒ **此刻分配一个永久 UUID**，记在本会话的 assigned 表里，随 `a` 行写进文件。
+ *  两种残余因此消失：同内容两条各拿各的 UUID（不再被合并）；内容改了只是"换了一条"，
+ *  不会被误认成别的消息。分配表只活在进程内：写进文件后重启回放直接读到 id，不需要重新分配。
+ *  （分配表的键是内容哈希 —— 它只负责"认亲"，不再承担身份职责。） */
+export function resolveLiveIds(messages: any[], st: { assigned: Map<string, string> }): string[] {
+  const out: string[] = new Array(messages.length)
+  const seen = new Map<string, number>()
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]
+    if (m && typeof m.id === 'string' && m.id) { out[i] = m.id; continue }
+    /* 认亲键 = 内容哈希 + 同内容第几次出现。加序号是因为"两条一模一样的消息"必须各拿各的身份
+       （这正是旧方案做不到的那一条）。序号按**数组顺序**数，而回放侧是从文件直接读 id、不做分配，
+       所以不存在"两套顺序打架"的问题。 */
+    const base = idOf(m, i)
+    const n = (seen.get(base) || 0) + 1
+    seen.set(base, n)
+    const key = n === 1 ? base : `${base}#${n}`
+    let mid = st.assigned.get(key)
+    if (!mid) { mid = `m:auto:${randomUUID()}`; st.assigned.set(key, mid) }
+    out[i] = mid
+  }
+  return out
 }
 
 function ensureState(id: string): SState {
@@ -357,6 +405,7 @@ function ensureState(id: string): SState {
       hasHeader: false, metaSig: '', timer: null, writing: false, again: false,
       segments: [], curSeg: '0001.jsonl', curSegN: 0, lastMeta: null, pendingFixes: '', pendingFixIds: [], metaOnDisk: false,
       failCount: 0, failTimer: null, lastFullVerifyAt: 0, lastCompactAt: 0, fd: null, pendingBytes: 0,
+      assigned: new Map(),
     }
     states.set(id, st)
   }
@@ -385,18 +434,31 @@ interface Accum {
   owner: string[]
 }
 
+/** ★1208b：把 op 级身份**落回消息对象**（只补空 id，绝不覆盖消息自带的）。
+ *  为什么必须落到对象上：回放出来的 messages 还要参与下一次比对。如果身份只存在 ids 数组里，
+ *  消息本身仍是无 id，下一拍 buildPlan 又得按内容现算 —— "落盘分配"就白做了，重启后每次读盘
+ *  都会得到一套全新身份 ⇒ 整段重写。落到 m.id 上，它就永久跟着这条消息走。 */
+function adoptId(m: any, opId: unknown): void {
+  const id = String(opId || '')
+  if (!id || !m || typeof m !== 'object') return
+  if (typeof m.id === 'string' && m.id) return
+  m.id = id
+}
+
 /** 把 op 应用到**累积** state（这就是跨段 P/D 生效的原因：后段 op 作用于前段的 ids/messages）。 */
 function applyOp(op: any, acc: Accum, seg: string): void {
   if (!op || typeof op !== 'object') return
   const t = op.t
   if (t === 'h') return
   if (t === 'a') {
+    adoptId(op.m, op.id)
     acc.messages.push(op.m)
-    acc.ids.push(idOf(op.m, acc.messages.length - 1))
+    acc.ids.push(String(op.id || '') || idOf(op.m, acc.messages.length - 1))
     acc.owner.push(seg)
     return
   }
   if (t === 'r') {
+    adoptId(op.m, op.id)
     const i = acc.ids.indexOf(String(op.id))
     if (i < 0) {
       acc.messages.push(op.m)
@@ -409,7 +471,8 @@ function applyOp(op: any, acc: Accum, seg: string): void {
   }
   if (t === 'i') {
     const m = op.m
-    const mid = String(op.id || idOf(m, acc.messages.length))
+    adoptId(m, op.id)
+    const mid = String(op.id || idOf(m, acc.messages.length - 1))
     if (op.af == null) {
       acc.messages.unshift(m); acc.ids.unshift(mid); acc.owner.unshift(seg); return
     }
@@ -512,15 +575,27 @@ function segmentsMetaOf(r: ReplayResult, list: string[]): SegmentMeta[] {
   })
 }
 
-/** 记尾部窗口签名（只留最后 TAIL_K 条，map 不会涨） */
+/** ★1208b：内容签名 —— **刻意不含 id**。
+ *  id 是身份，不是内容。回放时会把 id 补回到消息对象上（adoptId），内存里那一份可能还没有；
+ *  若拿 id 一起算签名，同一批消息在"读盘后"和"落盘前"的签名永远不相等 ⇒ 每拍都以为内容变了、
+ *  写一堆 r 行（这正是集成测试第一次跑出来的失败现场）。 */
+function contentSig(m: any): string {
+  if (!m || typeof m !== 'object') return sha1(JSON.stringify(m))
+  const { id: _drop, ...rest }: any = m
+  return sha1(JSON.stringify(rest))
+}
+
+/** 记尾部窗口签名（只留最后 TAIL_K 条，map 不会涨）。
+ *  ★1208b：键必须用 resolveLiveIds（真正的身份），不能用 idOf（认亲哈希）—— 否则与 buildPlan
+ *  比较时用的键对不上，`sigs.get` 永远取不到值，快路径会把每条都当成"内容变了"。 */
 function refreshTailSigs(st: SState, messages: any[]): void {
   const next = new Map<string, string>()
+  const ids = resolveLiveIds(messages, st)
   const from = Math.max(0, messages.length - TAIL_K)
   for (let i = from; i < messages.length; i++) {
-    const m = messages[i]
-    const json = JSON.stringify(m)
+    const json = JSON.stringify(messages[i])
     stats.stringifyBytes += json.length
-    next.set(idOf(m, i), sha1(json))
+    next.set(ids[i], contentSig(messages[i]))
   }
   st.sigs = next
 }
@@ -549,10 +624,11 @@ function loadState(id: string, st: SState): void {
     st.lastMeta = meta
     const tail = new Map<string, string>()
     const from = Math.max(0, r.messages.length - TAIL_K)
+    const tailIds = resolveLiveIds(r.messages, st)
     for (let i = from; i < r.messages.length; i++) {
       const json = JSON.stringify(r.messages[i])
       stats.stringifyBytes += json.length
-      tail.set(idOf(r.messages[i], i), sha1(json))
+      tail.set(tailIds[i], contentSig(r.messages[i]))
     }
     st.sigs = tail
     return
@@ -678,8 +754,11 @@ interface Plan {
   stringifyBytes: number
 }
 
-function lineA(m: any): string {
-  return '{"t":"a","m":' + JSON.stringify(m) + '}\n'
+/** ★1208b：`a` 行要**带上落盘时分配的永久 id**。
+ *  以前不带 —— 消息没有 id 时，磁盘上就只剩内容，下次回放只能再按内容算一次身份，
+ *  等于"落盘分配"白做。带上它，回放直接读到永久身份（见 adoptId）。 */
+function lineA(m: any, id?: string): string {
+  return (id ? '{"t":"a","id":' + JSON.stringify(id) + ',"m":' : '{"t":"a","m":') + JSON.stringify(m) + '}\n'
 }
 function lineR(id: string, m: any): string {
   return '{"t":"r","id":' + JSON.stringify(id) + ',"m":' + JSON.stringify(m) + '}\n'
@@ -752,8 +831,27 @@ function buildPlan(id: string, payloadArg?: Record<string, any> | null, opts: { 
   let stringifyBytes = sigJson.length
   const metaChanged = metaSig !== st.metaSig || !st.metaOnDisk
 
-  const liveIds: string[] = new Array(messages.length)
-  for (let i = 0; i < messages.length; i++) liveIds[i] = idOf(messages[i], i)
+  const liveIds: string[] = resolveLiveIds(messages, st)
+  /* ★1208：**撞身份检测**（暴露，不兜底）。
+     resolveLiveIds 已经给同内容的多条各分配了不同 UUID，所以走到这里还重复的，
+     只可能是消息**自己带了一个重复的 id**（脏数据/上游出错）。那时 d/i/r 靠 indexOf 定位会改错一条，
+     必须点名，不让它变成无声事故（节流 60s，防热路径刷屏）。 */
+  {
+    const seen = new Set<string>()
+    const dups: string[] = []
+    for (let i = 0; i < liveIds.length; i++) {
+      const mid = liveIds[i]
+      if (seen.has(mid)) { if (dups.length < 5) dups.push(`${mid}（第 ${i} 条）`) } else seen.add(mid)
+    }
+    if (dups.length) {
+      const now = Date.now()
+      if (now - dupWarnAt > 60000) {
+        dupWarnAt = now
+        console.warn(`[session-store] ⚠ 消息 id 重复（${id.slice(0, 8)}，共 ${liveIds.length - seen.size} 条与前面重号）：` +
+          `${dups.join('、')} —— 这是消息自己带了重复 id（脏数据）。d/i/r 靠 id 定位，重号会改错/删错一条，请修上游`)
+      }
+    }
+  }
 
   /* verifyInPlace 发现的内容差异并入本批 append —— 不另开写盘通路。
      写成功后由 applyPlanToState 清空；写失败保留（下批重试，r 行幂等）。 */
@@ -780,7 +878,7 @@ function buildPlan(id: string, payloadArg?: Record<string, any> | null, opts: { 
         const json = JSON.stringify(m)
         stringifyBytes += json.length
         const mid = liveIds[i]
-        if (st.sigs.get(mid) !== sha1(json)) { out += lineR(mid, m); newLines++; changedIds.push(mid) }
+        if (st.sigs.get(mid) !== contentSig(m)) { out += lineR(mid, m); newLines++; changedIds.push(mid) }
       }
     } else {
       if (nCur > 0) {
@@ -788,10 +886,10 @@ function buildPlan(id: string, payloadArg?: Record<string, any> | null, opts: { 
         const m = messages[i]
         const json = JSON.stringify(m)
         stringifyBytes += json.length
-        if (st.sigs.get(liveIds[i]) !== sha1(json)) { out += lineR(liveIds[i], m); newLines++; changedIds.push(liveIds[i]) }
+        if (st.sigs.get(liveIds[i]) !== contentSig(m)) { out += lineR(liveIds[i], m); newLines++; changedIds.push(liveIds[i]) }
       }
       for (let i = nCur; i < nLive; i++) {
-        out += lineA(messages[i])
+        out += lineA(messages[i], liveIds[i])
         newLines++
         addedIds.push(liveIds[i])
         changedIds.push(liveIds[i])
@@ -1038,7 +1136,7 @@ async function flushOne(id: string): Promise<void> {
       const prevMetaSig = st.metaSig
       const prevHasHeader = st.hasHeader
       st.hasHeader = true
-      st.ids = messages.map((m, i) => idOf(m, i))
+      st.ids = resolveLiveIds(messages, st)
       st.pendingBytes = 0
       try {
         await writePlan(st, plan)
@@ -1130,7 +1228,7 @@ function verifyInPlace(id: string, st: SState): void {
   const payload = c.buildPayload(s)
   if (!payload) return
   const messages: any[] = Array.isArray(payload.messages) ? payload.messages : []
-  const liveIds = messages.map((m, i) => idOf(m, i))
+  const liveIds = resolveLiveIds(messages, st)
   /* ★L9-c-part2：**长度错位不再整体放弃，改公共前缀比对**。
      原来这里 `liveIds.length !== r.ids.length ⇒ return` —— 而本函数恰恰在"内存领先磁盘
      （有 pending 追加）的写拍"上被调 ⇒ 长度必然不等 ⇒ 永远早退，全量校验形同虚设；
@@ -1163,7 +1261,7 @@ function verifyInPlace(id: string, st: SState): void {
   for (let i = from; i < end; i++) {
     const json = JSON.stringify(messages[i])
     stats.stringifyBytes += json.length
-    if (sha1(json) !== sha1(JSON.stringify(r.messages[i]))) {
+    if (contentSig(messages[i]) !== contentSig(r.messages[i])) {
       fixes += lineR(liveIds[i], messages[i])
       fixIds.push(liveIds[i])
     }
@@ -1209,9 +1307,12 @@ function compactCurrentSegmentSync(id: string, st: SState): void {
   for (const op of ops) {
     if (!op || op.t === 'h') { seq++; continue }
     if (op.t === 'a') {
-      acc.messages.push(op.m); acc.ids.push(idOf(op.m, acc.messages.length))
+      acc.messages.push(op.m); acc.ids.push(idOf(op.m, acc.messages.length - 1))
     } else if (op.t === 'i') {
-      const mid = String(op.id || idOf(op.m, acc.messages.length))
+      /* ★1208：这里原来是 `acc.messages.length`（push 之前的下标，等于"第 n+1 个位置"），
+         与 applyOp 的 `length - 1` 差一位 —— 同一条消息在两条回放路径上算出不同身份。
+         idOf 已不再用下标（改内容哈希），差一位不再有毒，但写法必须归一：两处都用"这条消息实际所在的位置"。 */
+      const mid = String(op.id || idOf(op.m, acc.messages.length - 1))
       const at = op.af == null ? -1 : acc.ids.indexOf(String(op.af))
       if (at < 0) { acc.messages.push(op.m); acc.ids.push(mid) }
       else { acc.messages.splice(at + 1, 0, op.m); acc.ids.splice(at + 1, 0, mid) }
@@ -1229,7 +1330,7 @@ function compactCurrentSegmentSync(id: string, st: SState): void {
     seq++
   }
   const parts = [JSON.stringify({ v: 1, t: 'h', id, at: Date.now() }) + '\n']
-  for (const m of acc.messages) parts.push(lineA(m))
+  for (let i = 0; i < acc.messages.length; i++) parts.push(lineA(acc.messages[i], acc.ids[i]))
   cross.sort((a, b) => a.seq - b.seq)
   for (const c of cross) parts.push(c.kind === 'r' ? lineR(c.id, c.m) : lineD(c.id))
   const data = parts.join('')
@@ -1246,7 +1347,7 @@ function compactCurrentSegmentSync(id: string, st: SState): void {
   st.ids = st.ids.slice(0, histN).concat(acc.ids)
   st.curSegN = acc.messages.length
   for (let i = 0; i < acc.messages.length; i++) {
-    st.sigs.set(acc.ids[i], sha1(JSON.stringify(acc.messages[i])))
+    st.sigs.set(acc.ids[i], contentSig(acc.messages[i]))
   }
   const cur = st.segments[st.segments.length - 1]
   if (cur && cur.f === st.curSeg) { cur.bytes = st.bytes; cur.n = st.curSegN }
@@ -1320,7 +1421,7 @@ export function commitSync(id: string): void {
       writeAllSync(fd, Buffer.from(plan.data, 'utf8'))
       try { fs.fsyncSync(fd) } catch { /* ignore */ }
     }
-    st.ids = messages.map((m, i) => idOf(m, i))
+    st.ids = resolveLiveIds(messages, st)
     applyPlanToState(st, plan, messages)
     /* ★L2：同步退出路径同样要更新派生索引 —— 与 flushOne 同一条口径，不能让其中一条写盘路径漏掉。
        索引写失败只记 ERROR，不把已经成功的正文落盘说成失败。 */

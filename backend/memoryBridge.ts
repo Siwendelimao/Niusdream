@@ -12,6 +12,7 @@ import { Type } from 'typebox'
 import type { AgentTool } from './agentCompat.ts'
 import { buildFamilyTool } from './familyTool.ts'
 import { DATA_ROOT, BACKEND_ROOT } from './paths.ts'
+import { EMBED_DIRECTORY, memoryVenvExecutable } from './envAsset.ts'
 /* ★1126：用户画像(USER.md)/项目记忆(MEMORY.md)——每轮注入的两份 Markdown，与 SQLite 记忆库的生命周期完全不同 */
 import { addEntry, patchEntry, removeEntry, readProfile, profileTitle, parseProfileLinks, type ProfileKind } from './memoryProfile.ts'
 
@@ -78,7 +79,7 @@ function pythonCandidates(): PyCand[] {
    * 0918：envDir 由 server.ts 按 `<数据根>/env` 注入（或用户显式指定），dev 与打包版天然不同。 */
   const envDir = String(process.env.NIS_ENV_DIR || '').trim()
   if (envDir) {
-    push(path.join(envDir, 'memory-venv', 'Scripts', 'python.exe'), [], 'own')
+    push(memoryVenvExecutable(path.join(envDir, 'memory-venv')), [], 'own')
     push(path.join(envDir, 'python.exe'), [], 'own')
   }
   push(process.env.NIS_MEMORY_PYTHON, [], 'own')
@@ -113,6 +114,9 @@ function sitePackageDirs(bin: string): string[] {
     path.join(dir, '..', 'Lib', 'site-packages'),   // 标准 venv：venv\Scripts\python.exe → venv\Lib\site-packages
     path.join(dir, 'Lib', 'site-packages'),         // 便携/embed：python.exe 旁边的 Lib
     path.join(dir, '..', 'lib', 'site-packages'),
+    ...(process.platform !== 'win32' && fs.existsSync(path.join(dir, '..', 'lib'))
+      ? fs.readdirSync(path.join(dir, '..', 'lib')).filter(name => /^python\d+\.\d+$/.test(name)).map(name => path.join(dir, '..', 'lib', name, 'site-packages'))
+      : []),
     path.join(dir, 'site-packages'),                // 有些打包版直接把包放脚本目录
   ]
 }
@@ -290,7 +294,7 @@ class MemoryBridge {
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
         // 0913：数据目录注入（记忆/知识库/知识库附件——跟随「设置→通用→存储目录」）
-        env: { ...process.env, NIS_MEMORY_DIR: dataDir },
+        env: { ...process.env, NIS_MEMORY_DIR: dataDir, NIS_EMBED_MODEL_DIR: process.env.NIS_ENV_DIR ? path.join(process.env.NIS_ENV_DIR, EMBED_DIRECTORY) : '' },
       })
     } catch (e) {
       /* ★1003 并发批 4.17：原来不复位 started ⇒ 同步炸一次后 `if (this.started) return` 永久短路，
