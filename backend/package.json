@@ -13,7 +13,7 @@
     "@earendil-works/pi-agent-core": "1.1.0",
     "@earendil-works/pi-ai": "1.1.0",
     "@modelcontextprotocol/sdk": "^1.30.0",
-    "npm": "10.9.2",
+    "npm": "12.2.3",
     "playwright-core": "^1.62.1",
     "qrcode": "^1.5.4",
     "undici": "^8.10.1",
