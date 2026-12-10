@@ -57,6 +57,7 @@ export type ShellCtlCode =
   | 'no-ctl-port'        // 壳没提供控制面端口
   | 'timeout'
   | 'not-found'          // 404/405：壳版本还没实现这个端点
+  | 'tab-not-found'      // ★1210b：壳里没有这个标签（会话/标签被关或重建）；body 里带 sessionTabs
   | 'http-error'
   | 'bad-json'
   | 'net'
@@ -65,12 +66,15 @@ export class ShellCtlError extends Error {
   code: ShellCtlCode
   endpoint: string
   status: number
-  constructor(code: ShellCtlCode, message: string, endpoint = '', status = 0) {
+  /** ★1210b：结构化失败体（如 tab-not-found 的 sessionTabs 候选），供调用方重选而不是解析文本 */
+  data?: any
+  constructor(code: ShellCtlCode, message: string, endpoint = '', status = 0, data?: any) {
     super(message)
     this.name = 'ShellCtlError'
     this.code = code
     this.endpoint = endpoint
     this.status = status
+    this.data = data
   }
 }
 
@@ -203,7 +207,16 @@ function httpJson(port: number, method: 'GET' | 'POST', pathname: string, body: 
           const text = Buffer.concat(chunks).toString('utf-8')
           const code = res.statusCode || 0
           if (code === 404 || code === 405) return reject(new ShellCtlError('not-found', `${method} ${pathname} → HTTP ${code}（壳未实现该端点）`, pathname, code))
-          if (code >= 400) return reject(new ShellCtlError('http-error', `${method} ${pathname} → HTTP ${code} ${text.slice(0, 200)}`, pathname, code))
+          if (code >= 400) {
+            /* ★1210b：壳用 409 + `{reason:'tab-not-found', sessionTabs:[...]}` 表达"标签没了"。
+               这是**可自愈的结构化失败**（换一个明确存在且唯一的标签就能继续），
+               所以单独成一类，交给下面 shellCtl 的重试层；其余 4xx 仍是 http-error。 */
+            let body: any = null
+            try { body = text ? JSON.parse(text) : null } catch { /* 非 JSON，按原文报 */ }
+            if (body && body.reason === 'tab-not-found')
+              return reject(new ShellCtlError('tab-not-found', String(body.error || `${method} ${pathname}：标签不存在`), pathname, code, body))
+            return reject(new ShellCtlError('http-error', `${method} ${pathname} → HTTP ${code} ${text.slice(0, 200)}`, pathname, code))
+          }
           try { resolve(text ? JSON.parse(text) : {}) } catch { reject(new ShellCtlError('bad-json', `${method} ${pathname} 返回非 JSON：${text.slice(0, 120)}`, pathname, code)) }
         })
       },
@@ -249,10 +262,34 @@ export async function shellCtlPost(pathname: string, body: Record<string, any> =
 }
 
 /**
+ * ★1210b（老板拍板方案 B：明确失败 + 可自愈，不猜）：
+ * 壳回 `tab-not-found` 时，**只在能唯一确定目标**的前提下换一次标签重试——
+ * 优先用壳自己的 `active`（壳的权威状态，不是我们推测），只有一个候选也接受；
+ * 多个候选又没有 active ⇒ 如实把错误抛回去（连候选一起），绝不替 AI 挑一个。
+ * 这正是 Playwright/CDP 的 resolve→act 两步：目标没了要重新解析，而不是让服务端代选。
+ */
+async function retryResolvedTab(pathname: string, body: any, timeoutMs: number, desc: any): Promise<any> {
+  const key = String((body && body.key) || '')
+  if (!key) return null
+  let tabs: ShellViewInfo[] = []
+  try { tabs = await shellViews(key, 1500) } catch { return null }
+  if (!tabs.length) return null
+  const next = tabs.find(t => t.active) || (tabs.length === 1 ? tabs[0] : null)
+  if (!next || !next.tabId || String(next.tabId) === String(body.tabId || '')) return null
+  console.warn(`[shell] 标签 ${String(body.tabId || '(空)')} 已不存在，按壳的 active/唯一候选解析为 ${next.tabId}，重试一次（${pathname}）`)
+  return await shellCtlPost(pathname, { ...body, tabId: next.tabId }, timeoutMs, desc)
+}
+
+/**
  * 通用调用：`paths` 可给多个候选端点名，**只在 not-found 时**换下一个
  * （避免"其实已执行"的重放：/tab/new 之类不幂等的端点尤其要小心）。
+ *
+ * ★1210b：`relocateTab` 是**逐调用点显式开**的，不给默认值 —— 只有只读/可重试的操作
+ * （目前是截图）才允许"标签没了就按壳的 active 重新解析再试一次"。
+ * 关标签、切标签、改设备这些**作用对象敏感**的操作必须严格失败：
+ * 替它们猜一个标签，等于悄悄动到别人的页面，比报错糟得多。
  */
-export async function shellCtl(paths: string | string[], body: Record<string, any> = {}, opts: { timeoutMs?: number; desc?: ShellDescriptor | null; method?: 'GET' | 'POST' } = {}): Promise<any> {
+export async function shellCtl(paths: string | string[], body: Record<string, any> = {}, opts: { timeoutMs?: number; desc?: ShellDescriptor | null; method?: 'GET' | 'POST'; relocateTab?: boolean } = {}): Promise<any> {
   const list = Array.isArray(paths) ? paths : [paths]
   const timeoutMs = opts.timeoutMs || 5000
   const method = opts.method || 'POST'
@@ -263,6 +300,10 @@ export async function shellCtl(paths: string | string[], body: Record<string, an
     } catch (e: any) {
       last = e
       if (e instanceof ShellCtlError && e.code === 'not-found') continue
+      if (opts.relocateTab === true && e instanceof ShellCtlError && e.code === 'tab-not-found') {
+        const retried = await retryResolvedTab(p, body, timeoutMs, opts.desc)
+        if (retried !== null) return retried
+      }
       throw e
     }
   }
@@ -340,7 +381,9 @@ export interface ShellShot { data: string; mime: string; width: number; height: 
  * 必须带超时：壳内部自带硬超时（默认 5s），这里再兜一层，绝不能让工具队列挂死。
  */
 export async function shellShot(key: string, timeoutMs = 8000, tabId?: string): Promise<ShellShot> {
-  const r = await shellCtl('/capture', { key, tabId, timeoutMs: Math.min(Math.max(timeoutMs - 500, 500), 20000) }, { timeoutMs })
+  /* ★1210b：截图是只读操作 ⇒ 允许"标签已不在时按壳的 active 重新解析重试一次"；
+     关标签/切标签/改设备不传这个开关（见 shellCtl 的说明）。 */
+  const r = await shellCtl('/capture', { key, tabId, timeoutMs: Math.min(Math.max(timeoutMs - 500, 500), 20000) }, { timeoutMs, relocateTab: true })
   if (r && r.ok === false) {
     throw new ShellCtlError('http-error', `壳截图失败：${String(r.reason || 'unknown')}${r.error ? '（' + String(r.error) + '）' : ''}`, '/capture')
   }
@@ -378,21 +421,24 @@ export async function shellCloseTab(key: string, tabId: string, timeoutMs = 8000
  * 顺序：先查 /list —— 已有就不动（`/rebuild` 会销毁旧 view，绝不能乱调）；确实没有才 /view/ensure（未来）
  * 或 `/rebuild` 建一个（这是壳支持的"按 key 复活"语义，browserHost.rebuild）。
  */
-export async function shellEnsureView(key: string, url: string, profileDir: string, timeoutMs = 8000): Promise<{ tabId: string }> {
+export async function shellEnsureView(key: string, url: string, profileDir: string, timeoutMs = 8000): Promise<{ tabId: string; created: boolean }> {
   try {
     const existing = await shellViews(key, 1500)
-    if (existing.length) return { tabId: existing[0].tabId }
+    /* ★1208g（老板拍板方案 A）：**已有**那就不是我们建的 —— created=false。
+       这个标记是给引擎侧的"待用首页"用的：只有我们自己刚建出来的空白页才可以被 AI 导航接管；
+       用户开着的页永远不碰（原来只返回 tabId，引擎根本分不出这两种，只能另开一张新的）。 */
+    if (existing.length) return { tabId: existing[0].tabId, created: false }
   } catch { /* 查不到就往下试 */ }
   try {
     const r = await shellCtl(['/view/ensure', '/ensure'], { key, url, profileDir }, { timeoutMs })
-    return { tabId: String(r?.tabId || r?.id || '') }
+    return { tabId: String(r?.tabId || r?.id || ''), created: true }
   } catch (e: any) {
     if (!(e instanceof ShellCtlError && e.code === 'not-found')) throw e
   }
   // 壳只支持 rebuild（=按 key 销毁并重建）——只在"确认没有 view"之后才走到这里
   const r2 = await shellCtlPost('/rebuild', { key, url, profileDir }, timeoutMs)
   if (r2 && r2.ok === false) throw new ShellCtlError('http-error', `壳重建视图失败：${String(r2.reason || 'unknown')}`, '/rebuild')
-  return { tabId: String(r2?.viewId || 'main') }
+  return { tabId: String(r2?.viewId || 'main'), created: true }
 }
 
 /** 壳侧 profile 的 session 目录（P0-4：必须指到 <key>/Default，否则静默 0 条 cookie） */

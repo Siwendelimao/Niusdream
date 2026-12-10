@@ -177,6 +177,16 @@ const CROSSTALK_EVENT_TYPES = new Set(['session/hitl-request', 'session/question
  *  现在由这一条路由规则覆盖（订阅该会话的连接 + 跨会话通道都收到），语义等价、少一套投递。 */
 const STATUS_EVENT_TYPES = new Set(['session/status', 'session/interaction-done'])
 
+/** ★1210：**未读投影帧（`session/projection` + `key:'unread'`）属于"列表级事实"，必须跨会话送达。**
+ *
+ *  实测病根（老板 1210）：`session/projection` 不在任何白名单里 ⇒ 落到下面最后一条"内容帧只给订阅了该 sid 的连接"
+ *  ⇒ **只有打开着这条会话的窗口收得到未读**；人盯着侧栏列表（那条会话没打开）永远收不到 ⇒ 只能刷新
+ *  走 `session.list` 才对上（"刷新一下才变成真未读"就是这么来的）。
+ *  未读本来就是"侧栏要显示的东西"，和 `session/status` 同族 —— 所以并进同一分支：
+ *  订阅了该会话的连接 + 跨会话通道都送。 */
+const isUnreadProjection = (f: DownFrame): boolean =>
+  payloadTypeOf(f) === 'session/projection' && String((f.payload as any)?.key || '') === 'unread'
+
 const payloadTypeOf = (f: DownFrame): string => {
   const t = f.payload?.type
   return typeof t === 'string' ? t : ''
@@ -206,7 +216,7 @@ export function shouldDeliver(conn: HubConnection, frame: DownFrame): boolean {
     return conn.crosstalk
   }
 
-  if (STATUS_EVENT_TYPES.has(pType)) {
+  if (STATUS_EVENT_TYPES.has(pType) || isUnreadProjection(frame)) {
     return conn.isSubscribed(frame.sid) || conn.crosstalk
   }
 

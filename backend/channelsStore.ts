@@ -97,6 +97,19 @@ export interface ChannelBot {
    * 0 = 不设冷却（只受 interjectPerHour 约束）——给「想让它活跃点」的场景用。
    */
   interjectCooldownSec?: number
+  /**
+   * 群成员认知条数（★1209）：注入提示词的「这个群里你见过的人」最多带几个。
+   * 空 = 默认 20；上限 80（= memberDirectory 的单群上限，超过没有意义）。
+   * 背景：原来写死 6 —— 50 人的群，AI 也只认得最近说话的 6 个。
+   */
+  rosterLimit?: number
+  /**
+   * ★1209 主人：这个机器人的「主人」是谁（openid）。
+   * 为什么需要：不给这一项时，群里谁说话在它眼里都一样（只有昵称），
+   * 陌生人也能指挥它干活。配上之后提示词会区分「主人 / 群里的朋友」。
+   * ⚠️ openid 是**按机器人分配的**（同一个 QQ 号在不同 bot 下 openid 不同）⇒ 每台各配一次。
+   */
+  ownerPeer?: string
 }
 
 export interface ChannelConfig {
@@ -397,6 +410,14 @@ export function updateBot(id: string, key: string, patch: Partial<ChannelBot>): 
   }
   if (typeof patch.permissionMode === 'string' && ['confirm', 'high_only', 'full_access'].includes(patch.permissionMode)) {
     bot.permissionMode = patch.permissionMode as ChannelBot['permissionMode']
+  }
+  /**
+   * ★1209（老板实测"设了还是未设置"）**根因**：这个函数原来**根本没处理 ownerPeer** ——
+   * 界面按钮和 `/主人` 命令都提示成功，patch 传进来却被静默丢掉，persist 写的还是旧值。
+   * 空串 = 清除该归属者；长度夹到 80（openid 长度够用）。
+   */
+  if (typeof patch.ownerPeer === 'string') {
+    bot.ownerPeer = patch.ownerPeer.trim().slice(0, 80) || undefined
   }
   // 群聊插嘴（0912 二十四批）：布尔开关 + 门槛白名单 + 数值夹取
   if (typeof patch.interject === 'boolean') bot.interject = patch.interject

@@ -13,8 +13,9 @@ import type { AgentTool } from './agentCompat.ts'
 import { buildFamilyTool } from './familyTool.ts'
 import { DATA_ROOT, BACKEND_ROOT } from './paths.ts'
 import { EMBED_DIRECTORY, memoryVenvExecutable } from './envAsset.ts'
-/* ★1126：用户画像(USER.md)/项目记忆(MEMORY.md)——每轮注入的两份 Markdown，与 SQLite 记忆库的生命周期完全不同 */
-import { addEntry, patchEntry, removeEntry, readProfile, profileTitle, parseProfileLinks, type ProfileKind } from './memoryProfile.ts'
+/* ★1126：用户画像(USER.md)——每轮注入的 Markdown，与 SQLite 记忆库的生命周期完全不同
+ * ★1208（老板拍板）：项目记忆 MEMORY.md 已整块删除，这里只剩画像一份 */
+import { addEntry, patchEntry, removeEntry, readProfile, profileTitle, parseProfileLinks, PROFILE_LIMIT, DEFAULT_SECTIONS } from './memoryProfile.ts'
 
 /* ── 内核脚本路径（0917 支持 env 覆盖 / **0918 改为随应用自带**）──────
  * 背景（双版本隔离）：以前打包版（版本1）与开发版（版本2）都 spawn 网页版目录里那一份内核脚本
@@ -906,35 +907,38 @@ function buildKnowledgeDeleteTool(): AgentTool<any> {
 let profileWriteConfirm = false
 export function setProfileWriteConfirm(v: boolean): void { profileWriteConfirm = !!v }
 
-/** ★1126：编辑「用户画像」(USER.md ≤1400) / 「项目记忆」(MEMORY.md ≤2200)。
- *  为什么单独一个动作：这两份是**每轮注入**的常驻内容，和 SQLite 记忆库完全不同的生命周期
- *  （见 memoryProfile.ts 头注释）。超上限会报错、不自动压缩 —— 逼模型自己合并取舍。 */
+/** ★1126：编辑「用户画像」USER.md（每轮注入的硬约束）。
+ *  ★1208（老板拍板）：
+ *   ① 项目记忆 MEMORY.md **整块删除** —— 项目知识归 NIS-notes.md，项目环境与铁律归项目根 AGENT.md；
+ *   ② 描述里**必须写清「什么时候非写不可」** —— 旧版只有"放哪、写什么"，实测 21 天只写 3 次；
+ *   ③ 条目要求**能自检**（写"默认不超过 15 行"，不写"偏好简洁"）—— 旧的叙述式画像写完了也管不住行为。
+ *  超上限会报错、不自动压缩 —— 逼模型自己合并取舍（见 memoryProfile.ts 头注释）。 */
 function buildProfileTool(): AgentTool<any> {
   return {
     name: 'profile_edit',
-    label: '画像/项目记忆',
-    description: '编辑「用户画像」(USER.md ≤1400 字) 或「项目记忆」(MEMORY.md ≤2200 字)——这两份**每轮都注入**，'
-      + '所以只放长期稳定的内容。'
-      + '【判据】用户表达**怎么跟我说话/他是谁** → target=user（分组：说话风格/喜欢/讨厌/协作/背景）；'
-      + '**环境事实或铁律**（工具路径、必须遵守的规矩）→ target=agent（分组：环境/铁律）；'
-      + '**具体技术教训/决策** → 走 memory(action=store)，别写这里。'
+    label: '用户画像',
+    description: '编辑「用户画像」USER.md（≤' + PROFILE_LIMIT + ' 字）—— 这份**每轮都作为硬约束注入**，不是参考资料。'
+      + '【必须写的时机（别只在嘴上答应）】用户纠正你的表达方式/篇幅/措辞；他说"我喜欢 / 我讨厌 / 以后都这样"；'
+      + '同一种要求他提了第二次；他明确说"记下来"。'
+      + '【每条必须能判定】写「默认不超过 15 行」而不是「偏好简洁」；'
+      + '写「不堆术语，非用不可就跟一句大白话」而不是「表达清晰」。写不成能判定的句子就先别写。'
+      + '【分组只能用】' + DEFAULT_SECTIONS.join(' / ') + '（前三是硬约束，背景只作理解）。'
+      + '【不要写这里】技术教训/项目事实/决策 → memory(action="store")；'
+      + '项目环境与铁律 → 项目根的 AGENT.md；项目知识 → NIS-notes.md（project_note）。'
       + '【超上限会报错】不自动压缩，要自己合并或删旧条目再写。',
     parameters: Type.Object({
-      target: Type.String({ description: 'user=用户画像 / agent=项目记忆' }),
       mode: Type.String({ description: 'add=追加一条 / patch=改一条（给 oldText）/ remove=删一条（给 oldText）/ read=看全文' }),
-      section: Type.Optional(Type.String({ description: '分组名（user: 说话风格/喜欢/讨厌/协作/背景；agent: 环境/铁律；也可自建新分组）' })),
-      content: Type.Optional(Type.String({ description: 'add/patch 的内容（一句话，简洁；不要写成长段落）' })),
+      section: Type.Optional(Type.String({ description: '分组名，只能是：' + DEFAULT_SECTIONS.join(' / ') })),
+      content: Type.Optional(Type.String({ description: 'add/patch 的内容（**一句能判定的话**，不要写成长段落）' })),
       oldText: Type.Optional(Type.String({ description: 'patch/remove 要匹配的旧条目片段（包含匹配即可）' })),
       confirmed: Type.Optional(Type.Boolean({ description: '设了「记录前询问」时必须先问过用户，确认后带 true 重调' })),
     }),
     async execute(_c: string, params: any) {
-      const target = String(params?.target || '').trim() as ProfileKind
-      if (target !== 'user' && target !== 'agent') throw new Error('target 只能是 user 或 agent')
       const mode = String(params?.mode || 'add').trim()
       if (mode === 'read') {
-        const doc = readProfile(target)
+        const doc = readProfile()
         return {
-          content: [{ type: 'text', text: `${profileTitle(target)}（${doc.chars}/${doc.limit} 字符）\n\n${doc.content}` }],
+          content: [{ type: 'text', text: `${profileTitle()}（${doc.chars}/${doc.limit} 字符）\n\n${doc.content}` }],
           details: { ok: true, chars: doc.chars, limit: doc.limit },
         }
       }
@@ -947,10 +951,10 @@ function buildProfileTool(): AgentTool<any> {
           content: [{
             type: 'text',
             text: `【需要用户确认】设置里开了「记录前询问」。请用 ask_user 问一句，例如：`
-              + `「要把它记进${profileTitle(target)}吗——${what}？」\n`
+              + `「要把它记进${profileTitle()}吗——${what}？」\n`
               + `用户同意后，带上 confirmed:true 再调一次本工具即可写入；不同意就不写。`,
           }],
-          details: { ok: false, needsConfirm: true, target, mode },
+          details: { ok: false, needsConfirm: true, mode },
         }
       }
       /* ★1126 关联**在写入时展开**（不是注入时）：
@@ -981,15 +985,15 @@ function buildProfileTool(): AgentTool<any> {
           }
         }
       }
-      const r = mode === 'patch' ? patchEntry(target, oldText, finalContent)
-        : mode === 'remove' ? removeEntry(target, oldText)
-          : addEntry(target, String(params?.section || ''), finalContent)
+      const r = mode === 'patch' ? patchEntry(oldText, finalContent)
+        : mode === 'remove' ? removeEntry(oldText)
+          : addEntry(String(params?.section || ''), finalContent)
       if (!r.ok) return { content: [{ type: 'text', text: `【写入失败】${r.error}` }], details: { ok: false, error: r.error } }
-      const doc = readProfile(target)
+      const doc = readProfile()
       return {
         content: [{
           type: 'text',
-          text: `已写入${profileTitle(target)}（${r.action}，分组「${r.section || '-'}」）——现 ${doc.chars}/${doc.limit} 字符`
+          text: `已写入${profileTitle()}（${r.action}，分组「${r.section || '-'}」）——现 ${doc.chars}/${doc.limit} 字符`
             + (doc.nearFull ? '\n⚠ 已接近上限：下次写入前请先合并或删掉旧条目。' : '')
             + `\n（下一轮生效：本轮的注入块是会话开始时的快照。）`,
         }],
@@ -1043,8 +1047,10 @@ export function buildMemoryTools(opts?: { projectId?: string }): AgentTool<any>[
         + '或者"这台机器 Node 在哪个路径/端口是多少"这类**环境固定事实**，请改用 `profile` 动作，别存进库。\n'
         + '· delete：id 精确删（hard=true 物理删，缺省=软删）或 query 按内容删匹配。\n'
         + '· distill：同主题散碎记忆合并成主题记忆草案（进待确认）——记忆条目多而碎时用；少或没同主题就不用调。\n'
-        + '· profile：改「用户画像 USER.md（≤1400 字）」或「项目记忆 MEMORY.md（≤2200 字）」——这两份**每轮注入**。'
-        + '判据：**怎么跟我说话/他是谁** → target=user；**环境事实或铁律** → target=agent；**具体技术教训/决策** → 走 store。'
+        + '· profile：改「用户画像 USER.md（≤' + PROFILE_LIMIT + ' 字）」——这份**每轮都作为硬约束注入**。'
+        + '**必须写的时机**：用户纠正你的表达方式/篇幅/措辞、"我喜欢/我讨厌/以后都这样"、同一要求提了第二次、"记下来"。'
+        + '**每条要能判定**（写"默认不超过 15 行"，不写"偏好简洁"）；分组只能用 ' + DEFAULT_SECTIONS.join('/') + '。'
+        + '**不要写这里**：技术教训/决策 → store；项目环境与铁律 → 项目根 AGENT.md；项目知识 → NIS-notes.md。'
         + 'mode=add/patch/remove/read；超上限会报错（不自动压缩，要自己合并）。\n'
         + memoryLocationHint(),
       members: [
@@ -1052,7 +1058,7 @@ export function buildMemoryTools(opts?: { projectId?: string }): AgentTool<any>[
         { action: 'store', tool: subs[1], required: ['content'], summary: '写入一条长期记忆（必须归 category）' },
         { action: 'delete', tool: subs[2], summary: '删除记忆（id 精确删或 query 匹配删）' },
         { action: 'distill', tool: subs[6], summary: '蒸馏：同主题散碎记忆合并成草案（进待确认）' },
-        { action: 'profile', tool: subs[7], required: ['target', 'mode'], summary: '★说话方式/环境固定事实走这里（user=画像 / agent=项目记忆；每轮注入）' },
+        { action: 'profile', tool: subs[7], required: ['mode'], summary: '★说话方式/禁令走这里（用户画像，每轮硬约束注入；项目环境与铁律走 AGENT.md）' },
       ],
     }),
     buildFamilyTool({

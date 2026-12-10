@@ -14,7 +14,8 @@
  */
 import { fetchQqAccessToken } from './qqPanel.ts'
 
-const API_BASE = 'https://api.sgroup.qq.com'
+// ★1209：官方 2026-08-10 统一为 api.bot.qq.com（旧域名 api.sgroup.qq.com 实测仍通，可回退）
+const API_BASE = 'https://api.bot.qq.com'
 
 interface QqSubMenuItem {
   name: string

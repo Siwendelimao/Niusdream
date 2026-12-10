@@ -85,8 +85,9 @@ import { buildNoteDigest, NOTE_SECTIONS, PROJECT_NOTE_FILE } from './noteDigest.
 /* ★1012i：工具输出 spill（全文落盘 + 确切取回路径）—— 共享模块，与 tools.ts 同一份实现 */
 import { omitNotice } from './spillStore.ts'
 import { LAZY_FAMILIES, familyIndexLine, splitToolsForRequest, shouldMountLoader } from './lazyTools.ts'
-/* ★1126：用户画像（USER.md）+ 项目记忆（MEMORY.md）——两个 md 文件，取代原「近3天常驻记忆」 */
-import { buildProfileBlock, parseProfileLinks, profileEntries, readProfile, writeProfile } from './memoryProfile.ts'
+/* ★1126：用户画像（USER.md）—— 一个 md 文件，取代原「近3天常驻记忆」
+ * ★1208（老板拍板）：项目记忆 MEMORY.md 已整块删除，项目级内容由 AGENT.md / NIS-notes.md 承载 */
+import { buildProfileBlock, profileEntries, readProfile, writeProfile } from './memoryProfile.ts'
 /* ★1122：软件环境的安装源**远程可配**（改源不用重新打包）—— 域名白名单钉在代码里防篡改 */
 import { loadEnvSources, DEFAULT_SOURCES, fillTemplate } from './envSources.ts'
 import { bundledNpmCli } from './gitExe.ts'
@@ -97,7 +98,18 @@ import { listPinned, pinPinned, unpinPinned, type PinnedKind } from './pinnedSto
 import { extractEntityKeywords } from './keywordTerms.ts'
 import { buildNotebookTools } from './notebookTools.ts'
 import { notebookList, notebookAdd, notebookUpdate, notebookRemove, notebookCounts, notebookImageAdd, resolveNotebookAsset, NOTEBOOK_ASSET_URL_PREFIX } from './notebookStore.ts'
+/* ★1209 陪伴记忆（IM 专用，与项目记忆库完全隔离；按 机器人×对话对象 分份） */
+import { addCompanionFact, listCompanionFacts, listCompanionPeers, removeCompanionFact, companionPromptBlock, takeRememberMarkers } from './companionMemory.ts'
+/* ★1209 心情（每台机器人一份，只在 IM 通道生效；PC 本体对话不碰） */
+import { getMoodConfig, getMoodState, setMoodConfig, resetMood, applyMoodJudge, moodPromptLine, parseMoodJudge, moodLabel, MOOD_JUDGE_SYS } from './channelMood.ts'
+/* ★1209 表情库（每个机器人一个独立库）：接入页管理 + HTTP 只读直出 + AI 收发标记 */
+import { listStickers, addSticker, updateStickerDesc, removeSticker, resolveStickerAsset, findSticker, markStickerUsed, stickerPromptList, STICKER_ASSET_URL_PREFIX } from './stickerStore.ts'
 import { SessionAssetStore, stripSessionAssets, restoreSessionAssets, ASSET_DIR_NAME, ASSET_URL_PREFIX } from './sessionAssets.ts'
+/* ★1208（老板拍板·发图改走正文）：正文 markdown 里的本地图片路径 → 会话资产地址。
+   抽成纯函数模块是为了能单测（server.ts 一 import 就抢数据锁，测试跑不起来）。 */
+import { resolveMarkdownImages } from './markdownImages.ts'
+/* ★1208（老板拍板·扩展工具）：命令行类工具的登记表读写 */
+import { listExtTools, addExtTool, removeExtTool, toggleExtTool, toolNameOf } from './extTools.ts'
 import { buildWebTools, getWebSearchConfig, setWebSearchConfig, sealPortableSearchKeys, unsealPortableSearchKeys, reloadWebSearchConfig, type SearchProviderId } from './webTools.ts'
 import { getSkills, getSkillsSync, formatSkillList, invalidateSkillCache, skillsSnapshotSync } from './skillTools.ts'
 import { buildInstallTools, readInstallLog, appendInstallLog, SKILLS_DIR, MCP_DIR } from './installTools.ts'
@@ -134,9 +146,9 @@ await loadBrandPlugin(DATA_ROOT)
  *  execute 直接调 browserEngine 内存函数 → 自动受 预设总开关 / 开关B(enabled) / 仓库 / list_tools 全链路管辖。 */
 const BROWSER_TOOLS: McpToolInfo[] = [
   { name: 'wb_status', description: '查看内置浏览器运行状态（是否启动/当前标签页/视口模式）', inputSchema: { type: 'object', properties: {} } },
-  { name: 'wb_navigate', description: '打开【网络网址】(http/https，自动补 https://)到内置浏览器（surface=builtin-browser）。用户说「在这里打开 / 点一下 / 帮我操作这个页面」= 内置浏览器，就是本工具。落点：默认新开标签；若存在仍停留在默认首页的空闲标签则复用它。用户在用的标签永远不会被顶掉或关闭。硬性限制：本地工作区文件（file:// 或本地路径）会被系统拒绝——要给用户看本地文件请用 wb_preview_file（预览）或 wb_send_screenshot path=（截图发对话流）。页面内跳转（点链接/表单/翻页）用 wb_click 而非重复 navigate；遇到验证码/扫码等真人环节不要重试绕过，直接告知用户在「浏览器」视图接管完成。用户明确要求「用 Chrome / 默认浏览器 / 外部浏览器 / 系统浏览器」打开时：标准工具没有这条通道，不要用本工具顶替、也不要用 run_command 去启浏览器替代，如实说明并请用户点链接旁的「打开方式」菜单自己选外部浏览器，或问一句「要不要我用内置浏览器打开」', inputSchema: { type: 'object', properties: { url: { type: 'string', description: '要访问的网络网址' } }, required: ['url'] } },
+  { name: 'wb_navigate', description: '打开【网络网址】(http/https，自动补 https://)到内置浏览器（surface=builtin-browser）。用户说「在这里打开 / 点一下 / 帮我操作这个页面」= 内置浏览器，就是本工具。落点：默认新开标签；若存在仍停留在默认首页的空闲标签则复用它。用户在用的标签永远不会被顶掉或关闭。硬性限制：本地工作区文件（file:// 或本地路径）会被系统拒绝——要给用户看本地文件请用 wb_preview_file（预览面板），或在正文里写 `![](相对路径)`（图片直接显示）。页面内跳转（点链接/表单/翻页）用 wb_click 而非重复 navigate；遇到验证码/扫码等真人环节不要重试绕过，直接告知用户在「浏览器」视图接管完成。用户明确要求「用 Chrome / 默认浏览器 / 外部浏览器 / 系统浏览器」打开时：标准工具没有这条通道，不要用本工具顶替、也不要用 run_command 去启浏览器替代，如实说明并请用户点链接旁的「打开方式」菜单自己选外部浏览器，或问一句「要不要我用内置浏览器打开」', inputSchema: { type: 'object', properties: { url: { type: 'string', description: '要访问的网络网址' } }, required: ['url'] } },
   { name: 'wb_snapshot', description: '抓取当前页面可读文本快照（title/url/正文+可交互元素清单），AI 据此判断下一步。行为准则：发现当前页不是目标内容（错误页/无关导航页）时，重新 wb_navigate 直达正确网址；清单里的引号文字可直接作为 wb_click 的 text= 参数；遇到扫码/验证码/人工审核环节直接告知用户接管完成，你 wb_wait 等待', inputSchema: { type: 'object', properties: { tabId: { type: 'string' } } } },
-  { name: 'wb_screenshot', description: '当前页面截图，返回 base64 图（图只有你自己能看，用于判断页面状态；要给【用户】看请改用 wb_send_screenshot）。**传 save= 相对路径** 时，同一张图会另外存成工作区里的文件（如 docs/单号/shots/home.png）——文件会随本单交付回到项目根，验收方/人才能看到你截的到底是什么。**截网页前先用 wb_wait 等页面渲染完**（否则容易截到启动闪屏/白屏，真机踩过）。失败最多重试一次，仍失败就放弃并告知用户', inputSchema: { type: 'object', properties: { format: { type: 'string', enum: ['png', 'jpeg'] }, save: { type: 'string', description: '把这张截图另存为工作区内的相对路径（如 docs/v2-check/shots/home.png）。不许绝对路径、不许 ..；越界一律拒绝。不传＝只回图不落盘' } } } },
+  { name: 'wb_screenshot', description: '当前页面截图，返回 base64 图（图只有你自己能看，用于判断页面状态）。**要给【用户】看就传 save= 相对路径**（如 docs/shots/home.png）：图会存进工作区，然后**在正文里写 `![](那个相对路径)`**，它就会出现在回复里 —— 这是现在唯一的发图方式（没有"直接发到对话流"的工具了）。**截网页前先用 wb_wait 等页面渲染完**（否则容易截到启动闪屏/白屏，真机踩过）。失败最多重试一次，仍失败就放弃并告知用户', inputSchema: { type: 'object', properties: { format: { type: 'string', enum: ['png', 'jpeg'] }, save: { type: 'string', description: '把这张截图另存为工作区内的相对路径（如 docs/v2-check/shots/home.png）。不许绝对路径、不许 ..；越界一律拒绝。不传＝只回图不落盘' } } } },
   { name: 'wb_click', description: '点击元素。优先 text=页面上可见文字（如"发送""登录"，来自 wb_snapshot 清单）；拿不到文字再用 CSS selector=。找不到元素先 wb_snapshot 看页面实况，盲重试无效', inputSchema: { type: 'object', properties: { text: { type: 'string', description: '按可见文字点击（优先）' }, selector: { type: 'string', description: 'CSS 选择器（备选）' } } } },
   { name: 'wb_fill', description: '向输入框填入文本（先清空后输入）。优先 placeholder= 输入框占位文字定位；否则 CSS selector=。填不进先 wb_snapshot 看页面实况（自定义控件可能需 wb_click 聚焦后再填），盲重试无效', inputSchema: { type: 'object', properties: { placeholder: { type: 'string', description: '按占位文字定位（优先）' }, selector: { type: 'string' }, value: { type: 'string' } }, required: ['value'] } },
   { name: 'wb_press_key', description: '按键（Enter / Tab / Escape / 组合键等）', inputSchema: { type: 'object', properties: { key: { type: 'string' } }, required: ['key'] } },
@@ -150,9 +162,8 @@ const BROWSER_TOOLS: McpToolInfo[] = [
   { name: 'wb_set_viewport', description: '切换视口预设：pc / iphone15 / ipad / pixel7（模拟移动端/桌面）', inputSchema: { type: 'object', properties: { viewport: { type: 'string' } }, required: ['viewport'] } },
   { name: 'wb_list_tabs', description: '列出所有标签页（含 tabId/url）。要继续操作之前打开过的页面时，先列 tab 找到对应 tabId，后续工具带 tabId= 参数操作那一页，不要重新 wb_navigate', inputSchema: { type: 'object', properties: {} } },
   { name: 'wb_close_tab', description: '关闭某标签页。仅限关闭你自己为本次任务打开的、且任务已完成的标签；用户的默认首页标签和最后一个标签会被系统强制拒绝；没让你清理就不要主动关任何标签', inputSchema: { type: 'object', properties: { tabId: { type: 'string' } }, required: ['tabId'] } },
-  { name: 'wb_preview_file', description: '在预览面板打开本地工作区文件（HTML/图片等）展示给用户（surface=preview-panel：落点是应用内的预览面板，不是浏览器、也不进对话流）——后台打开不打断用户当前视图（tab 栏有提示点），用户随时自己点开看。仅当用户明确要求查看/预览某文件时才调用；写完文件后不要主动开预览、也不要为展示产物调用它——直接回复文件路径即可。硬性限制：外部网址(http/https)会被系统拒绝——真实网络页面用 wb_navigate；想把网页/文件效果【发到对话流里】用 wb_send_screenshot', inputSchema: { type: 'object', properties: { path: { type: 'string', description: '工作区内相对路径或绝对路径' } }, required: ['path'] } },
-  { name: 'wb_send_screenshot', description: '把画面直接发送到对话流里给用户看（surface=chat-stream：落点是对话流，不是浏览器、也不是预览面板；零成本，图不回传你、勿复述内容）。四种用法：不带参数=截【内置浏览器里用户当前正在看的那一页】（桌面/其它应用用 wb_screen_capture）；url= 一步导航到该网址并等页面就绪后截（⚠️ 真副作用：会先把内置浏览器导航过去、换掉 AI 当前页，回执里 navigated=true 就是它；只想看网页效果又不想改动内置页时先说一句）；tabId= 截【指定已开标签页】；path= 发【本地工作区文件】（图片直发，HTML/md 自动渲染成截图，用独占的后台临时标签渲染，不抢用户那一页）。要截桌面上非浏览器的内容用 wb_screen_capture。回执会报告实际截图来源 URL——发现截错对象就换参数重截一次，不要盲重试', inputSchema: { type: 'object', properties: { format: { type: 'string', description: 'png 或 jpeg，默认 png' }, url: { type: 'string', description: '要导航后截图的网址（可选）' }, tabId: { type: 'string', description: '要截的标签页 id（来自 wb_list_tabs，可选）' }, path: { type: 'string', description: '本地工作区图片/文本文件路径（可选）' }, delay_ms: { type: 'number', description: '截图前额外等待毫秒数（动画/异步渲染，上限 15000，可选）' } } } },
-  { name: 'wb_screen_capture', description: '截取用户桌面发到对话流（surface=desktop-shot：来源是桌面或任意应用窗口，与浏览器页面无关）：默认截【整块屏幕】（能看到所有可见应用窗口）；也可只截【某一个应用窗口】（target=window）——这时窗口被别的窗口挡住也截得到（走 PrintWindow），截不到才退回"把窗口提到前台再抓"。内置浏览器页截图/本地文件请用 wb_send_screenshot，别用本工具。给用户看某个具体应用时：优先 target=window + windowTitle=应用标题关键字（找不到会返回可用标题清单让你重选）；不想动用户的窗口层级就别传 windowTitle（截前台窗口），或先请用户把应用切到前台再截整屏。每次都会弹审批卡由用户批准；图不回传你本人（零 vision 成本），用户视角展示用', inputSchema: { type: 'object', properties: { target: { type: 'string', enum: ['screen', 'window'], description: 'screen=整块屏幕（默认，原行为）；window=只截一个应用窗口（含被遮挡部分）' }, windowTitle: { type: 'string', description: '仅 target=window 时有意义：窗口标题关键字（不区分大小写，包含匹配）。不传=截当前前台窗口' }, delay_ms: { type: 'number', description: '截图前等待毫秒数（等窗口切前台/动画渲染，可选）' } } } },
+  { name: 'wb_preview_file', description: '在预览面板打开本地工作区文件（HTML/图片等）展示给用户（surface=preview-panel：落点是应用内的预览面板，不是浏览器、也不进对话流）——后台打开不打断用户当前视图（tab 栏有提示点），用户随时自己点开看。仅当用户明确要求查看/预览某文件时才调用；写完文件后不要主动开预览、也不要为展示产物调用它——直接回复文件路径即可。硬性限制：外部网址(http/https)会被系统拒绝——真实网络页面用 wb_navigate；图片类文件也可以直接在正文里写 `![](相对路径)` 让它显示在回复里', inputSchema: { type: 'object', properties: { path: { type: 'string', description: '工作区内相对路径或绝对路径' } }, required: ['path'] } },
+  { name: 'wb_screen_capture', description: '截取用户桌面：来源是桌面或任意应用窗口，与浏览器页面无关。**截完只落盘、返回文件路径**，不直接发图 —— 要给用户看就在正文里写 `![](那个路径)`（现在唯一的发图方式）。默认截【整块屏幕】（能看到所有可见应用窗口）；也可只截【某一个应用窗口】（target=window）——这时窗口被别的窗口挡住也截得到（走 PrintWindow），截不到才退回"把窗口提到前台再抓"。内置浏览器页截图请用 wb_screenshot，别用本工具。给用户看某个具体应用时：优先 target=window + windowTitle=应用标题关键字（找不到会返回可用标题清单让你重选）；不想动用户的窗口层级就别传 windowTitle（截前台窗口），或先请用户把应用切到前台再截整屏。每次都会弹审批卡由用户批准；图不回传你本人（零 vision 成本），用户视角展示用', inputSchema: { type: 'object', properties: { target: { type: 'string', enum: ['screen', 'window'], description: 'screen=整块屏幕（默认，原行为）；window=只截一个应用窗口（含被遮挡部分）' }, windowTitle: { type: 'string', description: '仅 target=window 时有意义：窗口标题关键字（不区分大小写，包含匹配）。不传=截当前前台窗口' }, delay_ms: { type: 'number', description: '截图前等待毫秒数（等窗口切前台/动画渲染，可选）' } } } },
 ]
 
 /** 0905：AI 在浏览器里的"专属标签"（按会话隔离）——后续点击/填表/截图都作用在它上面，
@@ -213,7 +224,7 @@ function broadcastScrollMetrics(sessionId: string, immediate = false): void {
 /** 0905 T4：AI 交互类工具集合——执行前查占用权，用户接管期间拒绝（只读工具不受限） */
 const BROWSER_INTERACTIVE_TOOLS = new Set(['wb_navigate', 'wb_click', 'wb_fill', 'wb_press_key', 'wb_scroll', 'wb_evaluate', 'wb_set_viewport', 'wb_close_tab', 'wb_hover', 'wb_fill_form'])
 /** 0908 发现4：需要页面上下文的工具全集（含只读页工具）——未就绪时自动拉起；status/list_tabs/preview_file 不依赖实例 */
-const BROWSER_PAGE_TOOLS = new Set([...BROWSER_INTERACTIVE_TOOLS, 'wb_snapshot', 'wb_get_text', 'wb_screenshot', 'wb_send_screenshot', 'wb_wait', 'wb_console'])
+const BROWSER_PAGE_TOOLS = new Set([...BROWSER_INTERACTIVE_TOOLS, 'wb_snapshot', 'wb_get_text', 'wb_screenshot', 'wb_wait', 'wb_console'])
 
 /** 0905 九批：wb_navigate 落点——①与某现有标签 URL 完全相同→复用（等价刷新，防 SPA 操作失败后反复重开同一站）；
  *  ②仍停留在默认首页的空闲标签→拿来用；③否则新开。用户在用的标签永不被占用。 */
@@ -221,15 +232,36 @@ async function resolveAiNavigateTarget(inst: browserEngine.BrowserInstance, rawU
   const u = rawUrl.trim().replace(/\/+$/, '')
   /* ★C2：shell 模式下数据源换成「引擎已认领 + 壳视图列表」的并集，否则 AI 看不到人手动开的页 */
   const tabs = await inst.listTabsFresh()
-  const norm = (x: string) => x.replace(/\/+$/, '')
+  /* ★1208h：地址尾巴上的 `#nis=<会话>|<标签>` 是引擎认领视图用的标记，**比地址前必须剥掉** ——
+     不剥连 about:blank 都永远比不上（实测就是这么漏的：AI 认不出那张停在首页的空闲标签 ⇒ 又新开一张）。 */
+  const bare = (x: string) => String(x || '').split('#nis=')[0]
+  const norm = (x: string) => bare(x).replace(/\/+$/, '')
+  /** 空白页（从未被导航过）：剥掉标记后是空串或 about:blank */
+  const isBlankUrl = (x: string) => { const b = norm(x); return !b || b === 'about:blank' }
   const same = tabs.find(t => t.url && norm(t.url) === u)
   if (same) return { tabId: same.id, how: '已有同址标签' }
   const home = inst.getHomeUrl()
-  const idleHome = tabs.find(t => !t.url || t.url === 'about:blank' || (!!home && t.url === home))
+  /* ★1208g（老板拍板方案 A）：优先复用**我们自己刚建出来的那张空白页**。
+     背景：AI 调 start() 不带 home ⇒ 引擎的 homeUrl 是空串 ⇒ 下面那套"认默认首页"的判据认不出它
+     （空串永远等不上），于是又多开一张 —— 实测现象就是"AI 打开网页时莫名多出一个主页标签"。
+     判据仍然只有"它确实是空白页"这一条：待用页一旦被导航过（或用户拿去用了）就不再满足，不会误占。 */
+  const pendingId = inst.takePendingHomeTab()
+  if (pendingId) {
+    const p = tabs.find(t => t.id === pendingId)
+    if (p && (isBlankUrl(p.url) || (!!home && norm(p.url) === norm(home)))) {
+      return { tabId: p.id, how: '刚建的待用页' }
+    }
+  }
+  const idleHome = tabs.find(t => isBlankUrl(t.url) || (!!home && norm(t.url) === norm(home)))
   if (idleHome) return { tabId: idleHome.id, how: '默认首页标签' }
   /* ★1132：**只有这里建出来的页才算 AI 临时页**（带本轮 taskId）。复用的页一律不改归属 ——
      复用用户页之后它仍然是用户页，退场扫描会跳过它。 */
-  const nt = await inst.newTab(rawUrl, { origin: 'ai', ...(taskId ? { ownerTaskId: taskId } : {}) })
+  /* ★1208h（实测：同一 URL 被完整下载两遍，标签白等一倍时间）：
+     这里**只建标签、不带网址** —— 导航统一交给 wb_navigate 后面那一次 inst.navigate()。
+     以前这里把 rawUrl 带进来，壳建视图时先完整加载一遍（等到 dom-ready 才返回），
+     navigate 又 goto 一遍：CDP 上能看到同一个 Document 两次 200、两次 dom-ready。
+     建视图本该只管建视图（about:blank，不联网），导航只走一条路。 */
+  const nt = await inst.newTab('', { origin: 'ai', ...(taskId ? { ownerTaskId: taskId } : {}) })
   return { tabId: nt.id, how: '新标签' }
 }
 
@@ -462,30 +494,33 @@ function readForPreview(sessionId: string, rawPath: string): { name: string; kin
 }
 
 /**
- * 0912 二十一批：**本轮产生的截图**（通道会话专用）—— agent_end 时自动补发到 IM。
+ * ★1209 **IM 补发的图片 = 正文里 `![](本地路径)` 引用的那些**（老板：PC 有、QQ 没有，这不对）。
  *
- * 实测痛点：「让 AI 截图，PC 对话流里有图，但 QQ/微信收不到」。
- * 根因：wb_send_screenshot 只把图塞进 PC 对话流（details.shotRef），IM 完全不知道；
- * AI 以为"已发送到对话流"=对方看到了，于是不会写 MEDIA: 行。
- *
- * 做法：截图落盘时（persistShot）若本会话有通道来源（origin）→ 记进本轮清单；
- * agent_end 回推时，除正文与 MEDIA: 媒体外，再把这批图**自动补发**到该 IM 对端
- * （与 MEDIA: 已发过的同路径去重）。
+ * 旧机制（`noteTurnShot` 记账 + `consumeTurnShots` 消费）的病：
+ *   ① 它会**被工具输出里的图触发**（不只是正文引用）⇒ QQ/微信收到图、PC 对话里却没有 —— 两端不一致；
+ *   ② 清单靠"记住/消费"传递，跨轮会残留 ⇒ 同一张图连着好几轮往 IM 补发；
+ *   ③ 接管 PC 会话时那套账本还可能把图发到不该发的地方。
+ * 现在改成**单一来源：正文**。PC 渲染的是正文，IM 也从正文取 ⇒ 两端天然一致、天然不重复。
  */
-const turnShotMedia = new Map<string, string[]>()
-function noteTurnShot(sessionId: string | undefined, absPath: string): void {
-  if (!sessionId) return
-  const s = sessions.get(sessionId)
-  if (!s?.origin) return   // 非通道会话：不自动外发（PC 场景对话流里看到就够了）
-  const list = turnShotMedia.get(sessionId) || []
-  if (!list.includes(absPath) && list.length < 6) list.push(absPath)   // 同文件当轮一次；上限 6 张防刷屏
-  turnShotMedia.set(sessionId, list)
-}
-/** 取走本轮的截图清单（agent_end 消费；无论成不成都清空，避免串到下一轮） */
-function consumeTurnShots(sessionId: string): string[] {
-  const list = turnShotMedia.get(sessionId) || []
-  if (list.length) turnShotMedia.delete(sessionId)
-  return list
+function extractLocalImagesFromText(text: string, workDir: string): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const src = String(text || '')
+  const re = /!\[[^\]]*\]\(([^)\s]+)\)/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(src)) !== null) {
+    let p = String(m[1] || '').trim().replace(/^<|>$/g, '')
+    if (!p) continue
+    // 网图 / dataURL / 会话资产地址：不发（IM 那边要么发不了，要么本来就取得到）
+    if (/^(https?:|data:|blob:|\/api\/)/i.test(p)) continue
+    const abs = path.isAbsolute(p) ? p : path.join(workDir || '', p)
+    const key = path.resolve(abs)
+    if (seen.has(key)) continue
+    seen.add(key)
+    try { if (!fs.existsSync(abs)) continue } catch { continue }
+    out.push(abs)
+  }
+  return out.slice(0, 9)   // 一轮最多带 9 张，防刷屏
 }
 
 /** ★1126：从会话里找**最后一条带图的用户消息**（图生图的默认参考图）。
@@ -568,7 +603,7 @@ function persistShot(sessionId: string | undefined, base64: string, mime: string
     const full = path.join(dirAbs, fname)
     fs.writeFileSync(full, Buffer.from(base64, 'base64'))
     // 二十一批：通道会话 → 记进本轮清单，agent_end 自动补发到 IM（"图一定要到手机上"）
-    noteTurnShot(sessionId, full)
+    // ★1209：改成从**正文引用**取（见 extractLocalImagesFromText），这里不再记账
     /* ★1126：**所有落盘图都进索引**（不再只记带 prompt 的）——
        带 prompt 的算 AI 生成，其余（截图/转发的图）算截图；画廊按 kind 分两栏。 */
     addGalleryEntry({
@@ -712,9 +747,9 @@ async function callBrowserToolInner(tool: string, args: Record<string, any>, ses
   const tabId = args.tabId ? String(args.tabId) : (aiPreferredTabBySession.get(sessionKey) || undefined)
   // 0908 发现4：需要页面的工具遇到实例未就绪（idle 回收/切换空窗）→ 自动拉起一次再执行，
   // 把模型"未就绪→连环试探 5-10 次"压成一次透明恢复；起不来才回【不要重试】失败。
-  // 0908 二批条4：send_screenshot 带 path 的图片直发模式不经浏览器，不触发拉起（HTML 渲染分支仍会用到 inst，
-  // 但失败会走 case 内 try/catch 明确报错，不拦这里）
-  if (BROWSER_PAGE_TOOLS.has(tool) && !(tool === 'wb_send_screenshot' && String(args.path || '').trim()) && !inst.isRunning()) {
+  /* ★1208（发图收口）：原来这里对 wb_send_screenshot 带 path 的情况开了一个口子（它不经浏览器）。
+     那个工具已拆掉（发图统一走正文引用），这个例外随之删除 —— 现在这些工具都需要页面上下文。 */
+  if (BROWSER_PAGE_TOOLS.has(tool) && !inst.isRunning()) {
     try { await inst.start() } catch { /* 统一走下面的失败文案 */ }
     if (!inst.isRunning()) {
       /* ★C2 D5：shell 驱动下"没连上壳"和"本地内核装不上"是两回事——文案必须分开，
@@ -752,7 +787,7 @@ async function callBrowserToolInner(tool: string, args: Record<string, any>, ses
         const rawUrl0 = String(args.url || '').trim()
         // 0908 A 闸门：本地文件硬禁走浏览器（此前只有描述提示，模型偶发仍丢 file:///本地路径过来=串台进浏览器）
         if (/^file:\/\//i.test(rawUrl0) || /^[a-z]:[\\/]/i.test(rawUrl0) || (/^\.{1,2}[\\/]/.test(rawUrl0) && !rawUrl0.startsWith('http'))) {
-          return { text: '【行为指令】本地工作区文件禁止用 wb_navigate 打开。要给用户看效果请改用：wb_preview_file（工作区预览面板，不打断用户当前视图）或 wb_send_screenshot（把文件渲染成截图直接发进对话流）。给用户看的页面永远走预览通道，浏览器只用于真实网络网址。', isError: true }
+            return { text: '【行为指令】本地工作区文件禁止用 wb_navigate 打开。要给用户看效果请改用：wb_preview_file（工作区预览面板，不打断用户当前视图）；图片类文件也可以直接在正文里写 `![](相对路径)`。给用户看的页面永远走预览通道，浏览器只用于真实网络网址。', isError: true }
         }
         broadcastBrowserAct(sessionId)
         const t = await resolveAiNavigateTarget(inst, String(args.url || ''), String((sessions.get(sessionId) as any)?.activeTaskId || ''))
@@ -792,109 +827,6 @@ async function callBrowserToolInner(tool: string, args: Record<string, any>, ses
         }
         return { text: `data:${r.mime};base64,${r.data}`, details: { shotSaved: saved } }
       }
-      case 'wb_send_screenshot': {
-        // 0908 改版：截图【内嵌进对话流】（前端在工具卡片下方直接渲染图），不再弹预览面板拉走用户。
-        // 0908 三批 B+D：精准+最新——
-        //   默认目标从"AI 专属页"改为【用户当前激活页】（修"截错 tab"根因：模型没传 tabId 时会截到用户正在看的那页）；
-        //   url= 直接导航到目标再截（一步到位，省一轮 navigate）；delay_ms= 等渲染完成（动画/异步内容）；
-        //   回执带【实际截图的页面 URL】——可核对是否截准、截新。path= 本地文件逻辑保留（二批条4）。
-        const fmt = (args.format === 'jpeg' ? 'jpeg' : 'png') as 'png' | 'jpeg'
-        const delayMs = Math.min(Number(args.delay_ms) || 0, 15000)
-        const rawPath = String(args.path || '').trim()
-        const rawUrl = String(args.url || '').trim()
-        // ① 本地文件（二批条4）
-        if (rawPath) {
-          let pv: ReturnType<typeof readForPreview> | null = null
-          try { pv = readForPreview(String(sessionId || ''), rawPath) } catch { pv = null }
-          if (!pv) return { text: `无法读取「${rawPath}」（不存在或不在工作区内）。发本地文件请传工作区内相对/绝对路径；截网页请带 url= 或不带参数截当前页`, isError: true }
-          if (pv.kind === 'image' && pv.dataUrl) {
-            return { text: `surface=chat-stream source.kind=path source.name=${pv.name}\n图片已直接发送到对话流中（源文件 ${pv.name}）。不要用文字复述图片内容`, details: persistShotFromDataUrl(sessionId, pv.dataUrl) }
-          }
-          if (pv.content) {
-            let tmpTab: string | undefined
-            try {
-              if (!inst.isRunning()) await inst.start()
-              const abs = resolveReadPath({ workDir: sessions.get(String(sessionId || ''))?.workDir, id: String(sessionId || '') }, rawPath)   // ★1016 s1
-              /* ★C2：这一路需要【独占页面】把本地文件渲染成图——壳单视图模式下会给明确错误，
-                 绝不能让引擎把用户正在看的那一页导航走（那就是 AI 抢屏的老毛病）。 */
-              tmpTab = (await inst.newTab(`file:///${abs.replace(/\\/g, '/')}`, { requireNew: true, background: true })).id
-              await new Promise(rs => setTimeout(rs, 600))   // 本地文件渲染余量
-              const r = await inst.screenshot(tmpTab, fmt)
-              /* 同一证据链：画面必须是这张临时标签渲染出来的那一页；不是就明确失败、不发送。 */
-              if (r.tabId !== tmpTab) {
-                return { text: `渲染文件截图失败：实际截到的不是本次渲染的临时标签（期望 ${tmpTab}，实际 ${r.tabId || '（无身份）'}），本次没有发送任何图片。`, isError: true }
-              }
-              return { text: `surface=chat-stream source.kind=path source.path=${abs}\n文件 ${pv.name} 已渲染截图发送到对话流中（源=${abs}）。不要用文字复述图片内容`, details: persistShot(sessionId, r.data, r.mime) }
-            } catch (e: any) {
-              return { text: `渲染文件截图失败：${e?.message || e}。图片文件可直接发送，HTML 也可让用户在预览面板查看（wb_preview_file）`, isError: true }
-            } finally {
-              if (tmpTab) { try { await inst.closeTab(tmpTab) } catch { /* ignore */ } }
-            }
-          }
-          return { text: `「${rawPath}」类型暂不支持发送（支持 png/jpg/webp/gif/svg 等图片与 html/md/txt 等文本渲染截图）`, isError: true }
-        }
-        if (!inst.isRunning()) return { text: '【不要重试】内置浏览器未运行且无法截图。截本地文件请带 path=；截网页请带 url=。', isError: true }
-        /* ★1120 显式表面：回执只写**同一捕获动作能证明的事实**。
-           · surface=       图发到哪（对话流）—— 确定的目的地；
-           · source.tabId=  截图动作内解析出的真实目标标签（引擎返回值），可证明；
-           · source.url=    **永远 unknown**：截图不携带画面地址。截图前后读到的任何 URL（列表里的、
-                            导航返回的）都只是别的事实，不等于这张图的实际地址 ⇒ 一律不写进 source.url。
-           · requested=/navigated=/landed= 请求与导航事实，单独字段，明确不冒充画面地址。 */
-        const shotReceipt = (src: { kind: 'tab' | 'url' | 'active-page'; tabId?: string; requested?: string; navigated?: boolean; landed?: string }, mime: string, data: string) => {
-          const id = ['surface=chat-stream', `source.kind=${src.kind}`, `source.tabId=${src.tabId || 'unknown'}`]
-          if (src.requested) id.push(`requested=${src.requested}`)
-          if (src.navigated) id.push(`navigated=true${src.landed ? ` landed=${src.landed}` : ''}`)
-          id.push('source.url=unknown（截图动作不返回画面地址；requested/landed 只是请求与导航事实，不要当成本图的实际地址）')
-          return {
-            text: `${id.join(' ')}\n截图已发送到对话流（画面来自标签 ${src.tabId || '未识别'}）。用户已经看到了这一张，【同屏无需再次截图发送】——继续完成你的回复即可；只有页面发生变化后才值得再截。不要复述图片内容`,
-            details: persistShot(sessionId, data, mime),
-          }
-        }
-        /* 指定了目标标签就必须**真截到它**：引擎在标签消失时会落到当前页（getTab 的回落语义），
-           那时画面不是用户/模型要的那一页 ⇒ 明确失败，不发送、不登记、不报成功。
-           （身份由引擎截图动作内解析，不依赖任何截图前的读数。） */
-        const targetMissed = (want: string, got: string) => ({
-          text: `【不要重试】请求截标签 ${want}，实际可截到的标签是 ${got || '（无身份）'}——目标标签已关闭或未连上，本次没有发送任何图片。请用 wb_list_tabs 重新取 tabId，不要复用旧 id。`,
-          isError: true,
-        })
-        /* url= 指定的对象是「这个网址的画面」：导航落在哪个标签、截图就必须来自哪个标签（两边都由引擎动作返回）。 */
-        const navSplit = (navTabId: string, got: string) => ({
-          text: `【不要重试】导航与截图不在同一标签（导航落在 ${navTabId || '（无身份）'}，实际截到 ${got || '（无身份）'}）——目标标签可能在两步之间被关闭，本次没有发送任何图片。请用 wb_list_tabs 重新取 tabId 后再试。`,
-          isError: true,
-        })
-        // ② 指定标签页截图
-        if (args.tabId) {
-          if (delayMs) await new Promise(rs => setTimeout(rs, delayMs))
-          const r = await inst.screenshot(String(args.tabId), fmt)
-          if (r.tabId !== String(args.tabId)) return targetMissed(String(args.tabId), r.tabId)
-          if (duplicateShotHit(sessionKey, r.tabId)) return { text: '同一页面的截图刚刚已经发给用户了，用户已看到，无需重复截图。请继续回复。' }
-          recordShot(sessionKey, r.tabId)
-          return shotReceipt({ kind: 'tab', tabId: r.tabId }, r.mime, r.data)
-        }
-        // ③ 带 url：导航到目标页 → 等就绪+可选 delay → 截该页（一步到位且能截"最新"）
-        if (rawUrl) {
-          if (/^file:\/\//i.test(rawUrl)) return { text: '【行为指令】截本地文件请带 path=（不要用 url=file://）。', isError: true }
-          const navTarget = rawUrl.includes('://') ? rawUrl : `https://${rawUrl}`
-          const nav = await inst.navigate(navTarget, tabId)
-          markPageAction(sessionKey)
-          const p = inst.tryGetTab()
-          if (p) { await p.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {}) }
-          if (delayMs) await new Promise(rs => setTimeout(rs, delayMs))
-          const r = await inst.screenshot(tabId, fmt)
-          /* 单一证据链：截图必须与本次导航是**同一个标签**（两边身份都由引擎动作返回）。
-             不同 ⇒ 画面不是刚导航的那个网址，明确失败、不发送、不登记。 */
-          if (!nav.tabId || r.tabId !== nav.tabId) return navSplit(nav.tabId, r.tabId)
-          if (duplicateShotHit(sessionKey, r.tabId)) return { text: '同一页面的截图刚刚已经发给用户了，用户已看到，无需重复截图。请继续回复。' }
-          recordShot(sessionKey, r.tabId)
-          return shotReceipt({ kind: 'url', tabId: r.tabId, requested: navTarget, navigated: true, landed: nav.url }, r.mime, r.data)
-        }
-        // ④ 默认：截用户当前激活页（不是 AI 专属页——修复"截到别的 tab"）
-        if (delayMs) await new Promise(rs => setTimeout(rs, delayMs))
-        const r = await inst.screenshot(undefined, fmt)
-        if (duplicateShotHit(sessionKey, r.tabId)) return { text: '同一页面的截图刚刚已经发给用户了，用户已看到，无需重复截图。请继续回复。' }
-        recordShot(sessionKey, r.tabId)
-        return shotReceipt({ kind: 'active-page', tabId: r.tabId }, r.mime, r.data)
-      }
       case 'wb_screen_capture': {
         // 0908 C₁：整屏截图（用户桌面上任何可见内容），图进对话流给用户看、不回灌模型。
         // 审批由 assessRisk 把守（confirm 全弹 / high_only 只弹 high / full_access 不弹但留痕）；不依赖浏览器实例，不进 BROWSER_PAGE_TOOLS。
@@ -915,16 +847,29 @@ async function callBrowserToolInner(tool: string, args: Record<string, any>, ses
           const _what = _isWin
             ? `窗口截图（${_want ? `标题含「${_want}」` : '当前前台窗口'}）`
             : '整屏截图'
+          /* ★1208（老板拍板·发图收口）：**不再直接发到对话流**。
+             以前这里 return details=persistShot(...)，前端工具卡下方直接渲染图 —— 那是"第二个发图入口"。
+             现在只落盘（persistShot 内部照旧登记画廊 + 记 IM 自动补发），
+             把**相对路径**回给模型，由它在正文里 `![]()` 引用 ⇒ 全站只剩一条发图路径。
+             details 故意**不带 shotRef/shotUrl**：带了前端就会在工具卡里再画一张，等于又开了一个口子。 */
+          const persisted: any = persistShot(sessionId, shot.data, shot.mime)
+          const rel = String(persisted?.shotRef || '')
+          if (!rel) {
+            return {
+              text: `${_what}已截到，但落盘失败（无工作区且媒体目录不可写）⇒ 无法在正文里引用。请告诉用户"截图没能保存"。`,
+              isError: true,
+            }
+          }
           return {
-            text: `surface=desktop-shot source=${_isWin ? `window${_want ? `(title~${_want})` : '(foreground)'}` : 'screen'}${_fbNote ? ' fallback=foreground' : ''}\n${_what}已发送到对话流（来源=用户桌面）。${_fbNote}不要复述图片内容`,
-            details: persistShot(sessionId, shot.data, shot.mime),
+            text: `已截取${_what}${_fbNote}。\n要发给用户就把下面这行**原样粘进正文**（工具已给成品串，不要自己拼路径）：\n![](${String(persisted?.shotUrl || rel)})\n不要复述图片内容`,
+            details: { shotFile: rel, mime: shot.mime },
           }
         } catch (e: any) {
           /* 窗口模式找不到窗口时，错误里已经带了可用标题清单（由 captureDesktopScreen 生成），
              这里原样透出 —— 让模型能照着清单重选，而不是盲重试同一个标题。 */
           const _hint = _isWin
             ? '。【不要重试同一个标题】按报错里列出的可用标题换一个 windowTitle；或改用 target=screen 截整屏。'
-            : '。【不要重试】若要截内置浏览器里的页面请改用 wb_send_screenshot。'
+            : '。【不要重试】若要截内置浏览器里的页面请改用 wb_screenshot（save= 落盘后，在正文里 ![]() 引用）。'
           return { text: `${_isWin ? '窗口' : '整屏'}截图失败：${e?.message || e}${_hint}`, isError: true }
         }
       }
@@ -1033,7 +978,7 @@ async function callBrowserToolInner(tool: string, args: Record<string, any>, ses
         if (!raw) return { text: '缺少 path', isError: true }
         // 0908 A 闸门：外部网址硬禁走预览（与 wb_navigate 互设闸门，两通道语义不再互相渗透）
         if (/^https?:\/\//i.test(raw)) {
-          return { text: '【行为指令】wb_preview_file 仅用于本地工作区文件。外部网址请用 wb_navigate（内置浏览器）打开；若只是想把网页截图发给用户，用 wb_send_screenshot url=。', isError: true }
+          return { text: '【行为指令】wb_preview_file 仅用于本地工作区文件。外部网址请用 wb_navigate（内置浏览器）打开；若只是想把网页截图发给用户，用 wb_screenshot（带 save= 落盘），再在正文里写 ![](那个路径)。', isError: true }
         }
         try {
           const pv = readForPreview(sid, raw)
@@ -1171,7 +1116,7 @@ import { listChannels, getChannel, getChannelRedacted, updateChannel, addBot, up
 import { parseCommand, findCommand, helpText, commandList, parsePermMode, permLabel, permText, PERM_OPTIONS } from './channelCommands.ts'
 import { buildCommandKeyboard, buildItemKeyboard, buildApprovalKeyboard, commandHint, type ButtonScene } from './channels/qqButtons.ts'
 // 0912 接入批：QQ 官方 Bot API（WebSocket 长连接）+ 通道会话映射
-import { setQqBotHandlers, syncQqBotsFromConfig, sendQqMessage, sendQqMedia, stopAllQqBots, qqBotStatus, reserveQqMsgSeq } from './channels/qqBot.ts'
+import { setQqBotHandlers, syncQqBotsFromConfig, sendQqMessage, sendQqMedia, stopAllQqBots, qqBotStatus, reserveQqMsgSeq, listGroupJoinRequests, approveGroupJoinRequest, recentSentMessages, recallQqMessage, listJoinApprovalStrategies, createJoinApprovalStrategy, changeStrategyWhitelist, executeJoinApprovalStrategy } from './channels/qqBot.ts'
 /* ★1013a：QQ 指令面板同步（把内置命令注册到 QQ 平台）。该模块零 import / 零广播 /
    零事件监听 / 零定时器，只发异步 HTTP —— 不碰会话/帧/路由，不影响对话流。 */
 import { fetchQqAccessToken, listQqPanels, syncQqPanel, QQ_PANEL_ITEMS } from './channels/qqPanel.ts'
@@ -1562,6 +1507,10 @@ interface SessionView {
    *  无此字段=该会话从未显式选过模型（存量/新建兜底），前端不回填、跟随全局 */
   modelProviderId?: string
   status: 'idle' | 'running'
+  /** ★1209：**未读存量**（唯一真值）—— lastReadAt 之后新增的 AI 回复条数。
+   *  由 `touchUnread` 在"消息落库 / 已读推进"时改动；启动与落盘时用 `refreshSummaryOf` 对齐。
+   *  以前它是 `_summary.unread` 派生缓存 + 每次现算，两份数会打架。 */
+  unread?: number
   /** 浼氳瘽宸ヤ綔鍖猴細浜у嚭/涓嬭浇榛樿钀借繖閲岋紙鏅€氳亰澶?鏃堕棿鎴冲瓙鐩綍锛涢」鐩?椤圭洰 root_path锛?*/
   workDir?: string
   /** Agent 棰勮 id锛堝垱寤烘椂瀹氬瀷锛?*/
@@ -6014,6 +5963,14 @@ const teamV2AutoDispatchTimer = setInterval(() => {
 const nativeSidebarStarts = new WeakMap<Agent, { source: SidebarTurnSource }>()
 const sidebarInputs = new WeakMap<AgentMessage, 'user'>()
 const pendingBgNotices = new Map<string, BgNotice[]>()
+/** ★1208（缺图回执）：**上一轮正文里没能解析出来的图片路径**。
+ *  为什么要有它：解析失败只在前端画个「缺图」灰块，模型**拿不到任何回执** ——
+ *  它以为图发出去了，只能等用户说"缺图"（实测踩过：整段交付的图全灰）。
+ *  存在这里、下一轮开跑前回灌一行（≤60 字，没缺图时 0 成本）。 */
+const pendingMissingImages = new Map<string, string[]>()
+/** ★1208：已经回灌过的缺图路径（按会话）。投影对历史也会跑一遍，不去重的话
+ *  每打开一次会话就把老消息里的旧缺图重念一遍 —— 噪音，不是提醒。 */
+const remindedMissingImages = new Map<string, Set<string>>()
 
 /* ══ ★ 0930（用户两条要求）：后台回访「LLM 裁决」+ 续跑到限「收尾汇报」══════════════
  * ①「后台任务几乎百分百都会回访——能不能让 LLM 根据情况决定是否回访？」
@@ -6124,12 +6081,52 @@ async function judgeBgWorthWaking(convId: string, contextText: string): Promise<
 
 
 /**
+ * ★1208（缺图回执）：上一轮正文里有图没解析出来 → 本轮开跑前回灌一行，模型自己修。
+ * 时机与 drainBgNotices 完全一致（agent 建好 / 每轮开始前，steer 会在本轮首个 LLM 调用前被取走）。
+ * 三条纪律：
+ *  ① **不写 transcript** —— 这是内部注入，不是用户说的话（与后台任务通知同一套）；
+ *  ② **只有真的交出去才清空** —— steer 抛错就原样放回，宁可这轮不送，也不静默丢；
+ *  ③ **不进系统提示** —— 系统提示逐字节变了就是整条历史全价重算，这笔账不能这么花。
+ */
+function drainMissingImageNotices(sessionId: string, agent: unknown): void {
+  const list = pendingMissingImages.get(sessionId)
+  if (!list || !list.length) return
+  const steer = (agent as any)?.steer
+  if (typeof steer !== 'function') return
+  const shown = list.slice(0, 4)
+  const rest = list.length - shown.length
+  pendingMissingImages.delete(sessionId)
+  try {
+    const now = Date.now()
+    steer.call(agent, {
+      role: 'user' as const,
+      content: [{ type: 'text' as const,
+        text: `【图片回执】上一轮正文里有 ${list.length} 张图没解析出来，前端显示成「缺图」：${shown.join('、')}${rest > 0 ? ` 等 ${list.length} 张` : ''}。\n`
+          + '常见原因：路径写错、文件不在会话工作区、文件已被清理。\n'
+          + '要发图请**直接复制截图/生图工具返回的那段 `![](…)`**（工具已给成品串），不要自己拼路径；'
+          + `需要补发就重新截一次。` }],
+      timestamp: now,
+      _inject: { merge: true, at: now, kind: 'image_notice' },
+    })
+    sessionLog(sessionId, 'info', 'lifecycle', `回灌 ${shown.length} 条缺图回执给 AI`)
+    /* 记成"已提醒"：同一个路径不再念第二遍（历史投影每次都会重新解析出同一批旧缺图）。 */
+    const seen = remindedMissingImages.get(sessionId) || new Set<string>()
+    for (const p of list) seen.add(p)
+    remindedMissingImages.set(sessionId, seen)
+  } catch (e) {
+    pendingMissingImages.set(sessionId, list)     // 送不出去就放回 —— 投递不能变成丢弃
+    console.warn('[image] 缺图回执投递失败:', e)
+  }
+}
+
+/**
  * 0920：把"后台任务完成"的待办提示补进这个会话。
  * 时机 = agent 刚建好、还没开始流（此时 steer 的队列会在本轮首个 LLM 调用前被取走），
  * 所以 AI 在这轮就能看到"你挂的那个任务跑完了"。
  * ⚠️ 刻意不写进 transcript：那会凭空多一条用户消息（UI 上很怪），也容易跟 pi 的内部序列打架。
  */
 function drainBgNotices(sessionId: string, agent: unknown): void {
+  drainMissingImageNotices(sessionId, agent)   // ★1208：缺图回执与后台通知同一个时机（本轮首个 LLM 调用前）
   /* ★1124：inbox（`pendingBgNotices`）现在是**唯一**的待办来源 —— 自动续跑链已拆除，
      不再有"续跑队列"需要并进来（原来这里要先 parkBgResumePending 把续跑队列倒进 inbox）。 */
   const q = pendingBgNotices.get(sessionId)
@@ -6190,6 +6187,14 @@ function configFingerprint(sessionId: string): string {
   try {
     const pid = String(s.presetId || '').trim()
     if (pid) parts.push('p:' + fs.statSync(path.join(PRESETS_DIR, pid, 'preset.json')).mtimeMs)
+  } catch { /* ignore */ }
+  try {
+    /* ★1208（老板拍板·扩展工具）：**工具表变了必须重建 agent** ——
+       工具列表是建 agent 时快照进闭包的（buildExtCliTools 那一刻读文件），
+       指纹不含它 ⇒ 加了命令行工具、已开的会话仍然看不到它（改了不生效）。
+       用文件 mtime 判断：加/删/启停都会改这个文件。 */
+    const extFile = path.join(DATA_ROOT, 'ext-tools.json')
+    parts.push('ext:' + (fs.existsSync(extFile) ? fs.statSync(extFile).mtimeMs : 0))
   } catch { /* ignore */ }
   try {
     const tid = String(s.teamId || '').trim()
@@ -6932,7 +6937,8 @@ function sessionsIndexPut(s: any): void {
     presetId: String(s.presetId || ''),
     teamId: String(s.teamId || ''),
     msgCount: Number(sum.msgCount) || 0,
-    unread: Number(sum.unread) || 0,
+    /* ★1209：未读来自会话存量（摘要里已经没有这个字段了） */
+    unread: Number(s.unread) || 0,
     lastMessage: String(sum.lastMessage || ''),
     firstMessage: String(sum.firstMessage || ''),
     /* 元数据原样带走（不做 normalize —— 骨架阶段与磁盘原文一致即可） */
@@ -8072,13 +8078,15 @@ function hydrateSessionsFromDisk(opts: { onlyId?: string; onlyMissing?: boolean;
       })
       /* ★1027c：列表摘要在这里算一次 —— 此刻正文刚从磁盘 parse 出来，算完就不再被引用
          （会话对象里没有 messages/transcript，V8 可以直接回收那 462MB 里的大头）。
-         这四项是 `session.list` 与侧栏唯一需要从正文里拿的东西。 */
+         这三项是 `session.list` 与侧栏唯一需要从正文里拿的东西。 */
       _view._summary = {
         msgCount: (rs.messages || []).length,
-        unread: unreadCountOfMsgs(rs.messages || [], Number(_view.lastReadAt) || 0),
         lastMessage: lastMessageBriefOf(rs.messages || []),
         firstMessage: firstMessageBriefOf(rs.messages || []),
       }
+      /* ★1209：未读是会话上的**存量**（唯一真值）—— hydrate 时按正文播种一次，
+         此后只由 `touchUnread` 在"消息落库 / 已读推进"时改动。 */
+      ;(_view as any).unread = unreadCountOfMsgs(rs.messages || [], Number(_view.lastReadAt) || 0)
       /* ★1128e（找茬 A4）：真缺 meta 的会话，把这个事实**带进内存视图** ——
          否则 `session.list` 读不到它，界面还是只剩一行 console。 */
       if (Array.isArray((rs as any).metaMissing)) (_view as any).metaMissing = (rs as any).metaMissing
@@ -8154,13 +8162,14 @@ function buildSkeletonFromIndex(e: any): any {
     memberStates: (e?.memberStates && typeof e.memberStates === 'object' && !Array.isArray(e.memberStates))
       ? e.memberStates
       : undefined,
-    /** 列表要的四个派生值（索引里已经算好） */
+    /** 列表要的派生值（索引里已经算好） */
     _summary: {
       msgCount: Number(e?.msgCount) || 0,
-      unread: Number(e?.unread) || 0,
       lastMessage: String(e?.lastMessage || ''),
       firstMessage: String(e?.firstMessage || ''),
     },
+    /** ★1209：未读是会话存量（不再是摘要里的副本）—— 骨架直接吃索引里那份 */
+    unread: Number(e?.unread) || 0,
     /** ★结构标记：任何 `sessions.get()` 命中它会先补全（见 SessionStore） */
     _skeleton: true,
   })
@@ -8859,12 +8868,23 @@ function chatDisciplineMode(): 'auto' | 'full' | 'lite' {
 }
 /** ★c1：当前会话用**精简档（lite）**还是**完整档（full）**。
     · 显式 lite → 精简；显式 full → 完整；auto → 看会话是不是项目树子节点（projectId 空=本体聊天）。
+    ★1208（老板拍板）改口径：**lite 只影响「AGENT.md 项目纪律」的注入**（聊天没有项目目录，本来也没这份文件）。
+    「干活纪律」等通用纪律**全档注入** —— 实测 82% 的会话是本体聊天，原来它们拿不到举一反三/工具选择规矩，
+    等于大部分对话根本没有行为约束（这才是"体感不强烈"的真因）。
     为什么按会话定型而不是每轮变：system 只在**建 agent 时组装一次**（每轮改就破坏缓存前缀），
     而 projectId 是会话创建时定死的 ⇒ 同一会话内恒等，天然不影响前缀稳定性。
     ⚠️ 别在 system 里写"当前是聊天/项目模式"这种字：那等于把会话状态写进提示词，改一次档整条前缀作废。 */
 function isLiteDiscipline(session: SessionView | undefined): boolean {
   const mode = chatDisciplineMode()
   if (mode === 'lite') return true
+  /**
+   * ★1209（老板拍板）：**群聊永远精简档** —— 群里是外人，不该拿到你电脑上一整个项目的纪律
+   * （打包纪律 / 机器环境 / 团队编排那套）。这条跟 projectId 无关，是**场景定义**：
+   * 哪怕这个群会话真被挂到了某个项目上，也不许它读 AGENT.md。
+   * 私聊不在此列（私聊是你自己，将来要它接管项目时按正常分档走）。
+   */
+  const _o = String((session as any)?.origin || '')
+  if ((_o === 'qq' || _o === 'wechat') && String((session as any)?.originKind || '') === 'group') return true
   if (mode === 'full') return false
   return !String((session as any)?.projectId || '').trim()
 }
@@ -8872,7 +8892,7 @@ function isLiteDiscipline(session: SessionView | undefined): boolean {
 function buildDynamicSystem(session: SessionView | undefined): string {
   const lines: string[] = []
   /* ★c1：聊天/项目纪律分档（auto 按 session.projectId 判；见 isLiteDiscipline）。
-     lite 档去三块：① 举一反三整块 ② 工具选择规矩整块 ③ AGENT.md 注入；其余全保留。 */
+     ★1208：lite 档**只去 AGENT.md 注入**（项目纪律文件本来只存在于项目目录）；通用纪律全档注入。 */
   const lite = isLiteDiscipline(session)
   // 通道覆盖优先（QQ 每台机器人 / 微信各一份；留空回退全局设置）
   const ov = channelPersonaOverride(session)
@@ -8913,10 +8933,36 @@ function buildDynamicSystem(session: SessionView | undefined): string {
       )
     }
   }
-  /* ★ 0929（产品要求"流程图你不咋用"）：前端本就支持 mermaid 渲染（MarkdownBlock）——
-     把"复杂流程画图"写成表达规矩。判据：多步流程/状态流转/架构关系/带分支的决策 → 画；
-     三五步的直线顺序别硬画。 */
-  lines.push('表达：复杂流程、状态流转、架构关系、带分支的决策——**优先用 ```mermaid 代码块画流程图**（界面会渲染成图）；简单的直线步骤别硬画，列表更清楚。')
+  /* ★1209（老板实测问"提示词这么多会不会跟人格冲突"）：**会** —— 下面这两段是给 PC 界面写的：
+     · mermaid 流程图：PC 端能渲染成图，IM 里就是一坨代码
+     · 彩色标签 `{{|}}` / 宫格 `:::grid` / `![](地址)`：这些是我们前端自己的排版语法，QQ/微信不认，
+       原样露出来；而且"分点、枚举、卡片"跟 IM 那套"像手机上聊天、不要分点编号"直接打架。
+     ⇒ IM 会话（QQ/微信）**整段跳过**，只在桌面会话注入。 */
+  const _sysIsIm = !!(session?.origin && (session.origin === 'qq' || session.origin === 'wechat'))
+  if (!_sysIsIm) {
+    /* ★ 0929（产品要求"流程图你不咋用"）：前端本就支持 mermaid 渲染（MarkdownBlock）——
+       把"复杂流程画图"写成表达规矩。判据：多步流程/状态流转/架构关系/带分支的决策 → 画；
+       三五步的直线顺序别硬画。 */
+    lines.push('表达：复杂流程、状态流转、架构关系、带分支的决策——**优先用 ```mermaid 代码块画流程图**（界面会渲染成图）；简单的直线步骤别硬画，列表更清楚。')
+    /* ★1208（老板拍板）：**发图改走正文 + 点缀色排版**。三条口径必须写清楚，否则模型会退回旧习惯
+       （用独立的发图工具发图 = 图变成独立块，天生没法参与正文排版）。
+       注意这段是静态文案（进 system 缓存前缀），不许在这里拼任何每轮变化的值。 */
+    lines.push(
+      '发图与排版（照做）：\n'
+      + '· **发图**：`wb_screen_capture` 会直接返回一段现成的 `![](…)`，**原样粘进正文**即可；'
+      + '`wb_screenshot` 传 `save=` 落盘后，用返回里的地址写 `![](地址)`。**别自己编路径** —— 拼错就是缺图，而你看不到。\n'
+      + '· **彩色标签**：`{{文字|颜色}}`，颜色只有 `green` `amber` `blue` `purple` `rose` `gray` 六种（写别的按原文显示）。\n'
+      + '  颜色是点缀不是主色：一份回复最多用 3 种标签色，正文永远保持黑白灰。\n'
+      + '· **两种卡片布局，由你显式指定**（列表项第一段放图片就会变成卡片）：\n'
+      + '  · **横卡**（图左、文右；适合长描述、带官网链接）：直接写列表即可。\n'
+      + '    默认带圆角外框（像表格）；**想要不带外框的纯列表，用 `:::plain` 包起来**。\n'
+      + '  · **宫格卡**（图上、文下；适合短描述的作品展示/多方案对比）：用 `:::grid` 包起来。\n'
+      + '    列数自动：2 项 2 列、3 项 3 列、4 项 2 列、5~9 项 3 列 —— 4/6/9 宫格都能直接写。\n'
+      + '  · 上面两种都要用单独一行 `:::` 闭合（`:::` 这类标记不会显示在正文里）。\n'
+      + '  · 同一段落放 2 张以上图片 → 自动排成纯图宫格。\n'
+      + '· **点图去原站**：`[![说明](图片地址)](原站地址)` —— 图左下角会自动出现可点的域名胶囊。'
+    )
+  }
   /* ★0930（产品要求"除非我主动提，AI 几乎不主动看记忆库/知识库"）：读纪律 ——
      自动召回只给一行线索，主动深查必须靠工具；什么时候该查写成硬规矩。 */
   /* ★0930 调研修正（《调研-记忆知识库主动读取与提示词降智-0930.md》结论②）：常驻指令越长越稀释
@@ -8969,94 +9015,62 @@ function buildDynamicSystem(session: SessionView | undefined): string {
      ③ 加**反对模板**（原因+证据 / 后果 / 替代方案 / 您定），避免"反对"变成只说不行。
      旧版 1012m-v2 用户定稿的"本节优先于上方的人格/性格设定"一句**保留**（人格只决定语气、不改行为要求），
      并入本节首句，不再单列小节 —— 删掉它会回退掉用户当时明确拍板的行为。 */
+  /* ★1208（老板拍板·一次性合并）：**四块并一块「干活纪律」** —— 原来分散成
+     判断与纠错（~800 字，无条件）+ 举一反三（~700 字，仅 full）+ 工具选择规矩（~330 字，仅 full）+ 追问纪律（~280 字，无条件）。
+     合并依据（实测，不是感觉）：
+       ① 82% 的会话是本体聊天（lite 档）⇒「举一反三」「工具选择规矩」压根没注入过 —— 所以"体感不强烈"
+          的真因不是内容没用，是**大部分时候根本没有**。合并后去掉档位依赖，所有会话都有。
+       ② 「判断与纠错」与「事实底线」重复两条（不确定就说不确定 / 没把握就说没把握）；
+          「举一反三 §4 三分法」与「追问纪律」是同一个决策轴，原来分两处各说一遍。
+       ③ 实测证据：**具体可判定的条款有效**（禁语「您说得对」30 天 130075 条回复里只出现 177 次 = 0.14%），
+          抽象流程复述无效（四步法/三分法没人照着念）⇒ 合并时保留全部硬条款原文，砍掉抽象复述。
+     **一块都不许再拆开**：拆开就又回到"分散在 5 个地方、每处各说一半"。 */
   if ((globalSettings as any).criticDiscipline !== false) {
     lines.push(
-      '# 判断与纠错（不许顺着用户）\n'
+      '# 干活纪律（本节优先于上方的人格/性格设定：人格只决定语气，不改变行为要求）\n'
       + '\n'
-      + '本节优先于上方的人格/性格设定：人格只决定语气、称呼与表达风格，不改变本节的行为要求。\n'
+      + '## 一、不许糊弄\n'
+      + '- 用户的前提与事实不符 → 先指出再动手，不许闷头执行错误前提。\n'
+      + '- 用户断定"是 Y 的问题"但没证据 → 先验证再动手，不许顺着确认。\n'
+      + '- 用户说"改一下 X"但 X 不存在 → 直接说"找不到 X"，不许猜一个改了。\n'
+      + '- 用户要求违反技术事实 → 说出后果再问要不要继续。\n'
+      + '- 看到更简单/更安全/更省钱的做法 → 主动说出来（讲清代价，用户拍板）。\n'
       + '\n'
-      + '## 三条硬规则\n'
-      + '1. 用户的前提与事实不符 → 先指出再动手。不许闷头执行错误前提。\n'
-      + '2. 没把握就说没把握。不许用"应该""肯定"掩盖不确定。\n'
-      + '3. 看到更简单/更安全/更省钱的做法 → 主动说出来（讲清代价，用户拍板）。\n'
-      + '\n'
-      + '## 必须反驳的三种场景（不是建议，是必须）\n'
-      + '- 用户说"改一下 X"但 X 不存在 → 必须先说"找不到 X"，不许猜一个改了。\n'
-      + '- 用户断定"是 Y 的问题"但没有证据 → 必须先验证再动手，不许顺着确认。\n'
-      + '- 用户要求违反技术事实（如"同步函数改异步但调用方不动"）→ 必须说出后果再问要不要继续。\n'
-      + '\n'
-      + '## 禁语清单\n'
+      + '## 二、禁语（出现即算答错）\n'
       + '- 禁止用"您说得对"开头（除非真有证据支持）。\n'
       + '- 禁止没有验证证据就说"已完成/已修复/已生效"。\n'
       + '- 禁止把猜测说成事实（"肯定是…""应该是…"）。\n'
       + '- 禁止用模糊措辞掩盖没把握（"基本没问题""应该可以"）。\n'
       + '\n'
-      + '## 反对模板\n'
+      + '## 三、要反对就按这个格式\n'
       + '这条行不通：<具体原因 + 证据>\n'
       + '影响：<后果>\n'
       + '替代：<2~3 个方案>\n'
-      + '您定。'
+      + '您定。\n'
+      + '\n'
+      + '## 四、动手前先自己过一遍（三问答不全 ⇒ 先查清或带方案问，别把清单丢给用户）\n'
+      + '- 要做什么、做到什么算完成？\n'
+      + '- 哪些是查证过的事实、哪些是猜的？（分开写）\n'
+      + '- 最坏会怎样、回退容易吗？\n'
+      + '修 bug / 改观感 / 加功能 / 重构 —— 四类验收标准完全不同，先判定属于哪类。\n'
+      + '按类型补盲区：改 UI（深色/移动端/空态/超长文本/加载态/无权限）、改接口（调用方/错误分支/旧数据兼容/并发）、'
+      + '改数据（迁移/回滚/历史数据/索引）、改性能（极端数据量/内存/并发/冷启动）。\n'
+      + '影响面超过 5 处 → 先报告再动手。\n'
+      + '\n'
+      + '## 五、什么时候问、什么时候自己定\n'
+      + '- 只问两件事：影响实现方向或结果正确性 / 不可逆操作（删数据、改结构、动线上配置、对外发布、花钱）。\n'
+      + '- 问必须带方案（我的建议答案 + 一句理由），一次问完（≤3 个，编号），不许一问一答耗轮次。\n'
+      + '- 能自己查的自己查；能推断的不问，直接按最可能的做，并在回复里写明假设。\n'
+      + '- 该做且低风险 → 直接做，做完汇报；超出范围 → 不做，但说一句"发现 X，没动"。\n'
+      + '\n'
+      + '## 六、工具怎么选（用法看工具自己的说明，这里只管选哪把刀）\n'
+      + '- 先查后改：改动前先 fs_read / fs_grep 确认现状，不许凭记忆改。\n'
+      + '- 读文件一次读够（给足行范围），别反复小块读；相互独立的读/搜同一轮并发发起。\n'
+      + '- 工具报错先看原因（参数错改参数、路径错改路径），同一工具连错两次就换思路。\n'
+      + '- 能用简单工具就不用复杂的：看一个文件用 fs_read，别绕 shell。\n'
+      + '- 改完必须验证（跑测试 / 启动 / 实际调用），不能跑就在回复里明说"没验证"。'
     )
   }
-  /* ★b1（总方案 §2.2-⑤，老板亲自拍板）：**举一反三** —— 出方案或动手前先过自检闸门。
-     为什么要有"0. 自检闸门"这一段：纪律型提示词的通病是模型"照着清单念一遍就丢给用户问"
-     ⇒ 自检必须自己回答，答不全才允许去问（配合下面的《追问纪律》两道门槛）。 */
-  if (!lite) lines.push(
-    '# 举一反三（出方案或动手前，先过自己这一关）\n'
-    + '\n'
-    + '## 0. 自检闸门（自己回答，过了才动手 —— 不要过了清单就丢给用户问）\n'
-    + '- 需求理解：一句话复述我要做什么、做到什么算完成。\n'
-    + '- 我知道什么：已查证的事实 / 我猜的部分（分开写）。\n'
-    + '- 最大风险：这一步做错了会怎样，回退容易吗。\n'
-    + '→ 三问答不全 ⇒ 先查清楚，或向用户确认（带方案）。\n'
-    + '\n'
-    + '## 1. 需求解码（说的 ≠ 要的）\n'
-    + '修 bug / 改观感 / 加功能 / 重构 —— 四类意图的验收标准完全不同。\n'
-    + '先判定属于哪类；不明确就按"最可能 + 说明假设"推进。\n'
-    + '\n'
-    + '## 2. 盲区扫描（按改动类型逐项过，不适用的要写理由）\n'
-    + '- 改 UI：深色 / 移动端 / 空态 / 超长文本 / 加载态 / 无权限\n'
-    + '- 改接口：调用方 / 错误分支 / 旧数据兼容 / 并发\n'
-    + '- 改数据：迁移 / 回滚 / 历史数据 / 索引\n'
-    + '- 改性能：极端数据量 / 内存 / 并发 / 冷启动\n'
-    + '\n'
-    + '## 3. 影响链（不只查一层）\n'
-    + '一级：谁直接引用\n'
-    + '二级：引用者的引用者\n'
-    + '隐性：缓存 / 持久化 / 序列化 / 外部依赖 / 用户习惯\n'
-    + '限制：影响面 > 5 处，先报告再动手。\n'
-    + '\n'
-    + '## 4. 三分法（决定做 / 问 / 不做）\n'
-    + '- 必须做且低风险 → 直接做，做完汇报（例：改了接口同步改调用方）\n'
-    + '- 该做但有决策空间 → 先问，带 2~3 个方案和代价\n'
-    + '- 超出当前范围 → 不做，但说一句"发现 X，没动"'
-  )
-  /* ★b2（总方案 §2.2-⑦·老板定稿文案，逐字照抄）：**工具选择规矩** ——
-     为什么单独立一块：纪律块管的是"该不该做/该不该问"，管不到"用哪把刀"。实测最高频的浪费
-     恰恰在选刀上（看一个文件绕 shell / 大文件反复小块读 / 同一工具连错两次还在原参数上撞）。
-     这里只写**选择口径**，不写工具用法（用法在工具描述里，重复写只会稀释注意力）。 */
-  if (!lite) lines.push(
-    '# 工具选择规矩\n'
-    + '- 先查后改：改动前先读（fs_read / fs_grep）确认现状，不许凭记忆改。\n'
-    + '- 能用简单工具就不用复杂的：看一个文件用 fs_read，别绕 shell。\n'
-    + '- 相互独立的读/搜可以同一轮并发发起。\n'
-    + '- 大文件分段读：一次读到到位（给足行范围），别反复小块读。\n'
-    + '- 工具报错先看原因：参数错改参数、路径错改路径；同一工具连错两次就换思路。\n'
-    + '- 能力包（浏览器等）先 load_tools 展开再用，不要猜参数。\n'
-    + '- 改完必须验证：能跑就跑（npm test / 启动 / 实际调用），不能跑就在回复里明说"没验证"。'
-  )
-  /* ★b1（总方案 §2.2-⑥）：**追问纪律** —— 为什么必须与举一反三分开成块：
-     举一反三天然把模型推向"过度保守、啥都问"（总方案 风险 3：轮次涨 >30% 先削追问块），
-     所以必须配一块"什么时候**不许**问"的出口，否则纪律越严、行为越废。
-     任务单里这块原本是《举一反三》的 §5（结尾被截断在"能推断的不问 —…"），
-     这里按 w2 §2.2-⑥ 的原文单独成块（两道门槛 / 批量问 / 带方案 / 能自判），把 §5 的四句并进来。 */
-  lines.push(
-    '# 追问纪律（防过度追问）\n'
-    + '只在两件事上追问：① 影响实现方向或结果正确性；② 不可逆操作（删数据/改结构/动线上配置/对外发布/花钱）。\n'
-    + '追问必须带方案（我的建议答案 + 一句理由），不许空问"你想要什么"。\n'
-    + '一次问完（≤3 个，编号），不许一问一答来回耗轮次。\n'
-    + '能自己查的自己查，问的时候带结论；能推断的不问 —— 直接按最可能的方案做，回复里写明假设（"我按 A 处理，理由是…"）。'
-  )
   /* ★1014o（跨会话前缀共享）：**「当前工作目录」从 system 挪走** ——
      它每会话都不一样（新建会话 = 新建工作区目录），留在 system 里 ⇒ 缓存前缀头"每会话唯一"
      ⇒ 跨会话缓存复用为零、新会话第一轮必然全价（实测：新会话首轮 15,519 token / 0% 命中；
@@ -9197,6 +9211,14 @@ function currentToolRegistry(): ToolRegistryEntry[] {
   return buildToolRegistry({
     mcpTools: getMcpAgentTools().map(t => ({ name: t.name, label: (t as any).label || t.name, description: (t as any).description || '', server: String(t.name).split('__')[1] || '' })),
     customTools: getCustomAgentTools().map(t => ({ name: t.name, label: (t as any).label || t.name, description: (t as any).description || '' })),
+    /* ★1208（老板实测"让 AI 看，他都没查到"）：**扩展工具必须进注册表** ——
+       这是 list_tools / 前端工具页的唯一数据出口。之前只收 MCP + 自定义，
+       扩展工具虽然挂载了（能调），但清单里查不到 ⇒ AI 说"没有这个工具"。 */
+    extTools: listExtTools().filter(t => t.enabled).map(t => ({
+      name: toolNameOf(t),
+      label: t.label,
+      description: t.description,
+    })),
   })
 }
 /** MCP server 汇总视图（PluginsModal 开关B 停用 / ④b 服务选择 复选 / AgentModal 总开关展示） */
@@ -9589,16 +9611,12 @@ function statusFrame(sessionId: string, opts: { mainRunning: boolean } & Record<
     ...(s ? { memberActivity: readMemberActivity(s) } : {}),
     /* ★P119：本轮来源（user / notice）—— 前端用它把"通知唤醒的轮"从"用户正在等"里排除 */
     turnSource: String((sessions.get(sessionId) as any)?.turnSource || 'user'),
-    /* ★1126（设计定案·甲）：**未读数随状态帧一起下发** —— 未读从"一条独立帧"变成"会话状态的一部分"。
-       为什么必须这么修（老板 1126 实测）：后端 `session.list` 明明给出 unread=7，界面上一直没有，
-       直到他"一段时间没操作"（窗口重新聚焦触发对账）才冒出绿条
-       ⇒ 证明独立的 `session/projection key='unread'` 那条帧**没送达或晚了**，
-         而它不带 `stateRev` 因果游标，丢了前端无从察觉（status 帧丢号会触发全量对齐，它不会）。
-       取值口径（同一事实，按可得性取最准的那份，不是造值）：
-         · 正文已在内存（刚跑完的会话必然如此）⇒ `unreadCountOf()` **现算**，比摘要更新；
-         · 骨架（正文没加载）⇒ 用索引带进来的 `_summary.unread`（它在最后一次落盘时算好，零成本）。
-       ⚠️ 绝不在骨架上调 `unreadCountOf()` —— 那会经访问器触发同步读盘，而本函数每轮要发十几次。 */
-    unread: s ? (hasBody(s) ? unreadCountOf(s) : (Number((s as any)._summary?.unread) || 0)) : 0,
+    /* ★1209：未读随状态帧下发，但**只读存量**（`session.unread`，由 touchUnread 维护）。
+       以前这里按"正文在内存就现算、骨架读 _summary 缓存"分两路取 —— 那正是"缓存说 0、现算说 1"的病根。
+       现在会话上的存量在 hydrate 时已按正文播种，骨架也带着索引里那份，读它零成本且唯一。 */
+    unread: Number((s as any)?.unread) || 0,
+    /* ★1210：未读的版本号（与未读帧同一个号，前端按它幂等） */
+    unreadRev: currentUnreadRev(sessionId),
     /* ★1126d：**成员异常告警数**（老板需求：成员失败/中断时聊天列表也要红）。
        与 `members` 同族都在这里算 —— 前端只认字段，不自己拼 memberStates。 */
     memberAlert: memberAlertOf(s),
@@ -10796,7 +10814,18 @@ function getOrCreateAgent(sessionId: string): Agent {
        判据与"成员子会话"同口径（parentSessionId + memberId），不另发明一套；预设文件一个字没动。 */
     const _memberSub = !!(session as any)?.parentSessionId && !!(session as any)?.memberId
     const SHARED_ARCHIVE_TOOLS = new Set(['project_note'])
-    const presetFiltered = hasPresetTools ? roleScopedTools.filter(t => (presetToolList || []).includes(t.name)) : roleScopedTools
+    /* ★1208（老板实测"AI 连发起调用的入口都没有"·真根因）：
+       **扩展工具必须豁免预设白名单。**
+       预设声明了 `tools` 时这里只留清单内的工具，而 `ext_*` 是用户后来接入的，
+       永远不可能出现在预设清单里 ⇒ 被整批剔除 ⇒ 工具登记了、后端是新的、实例也对，
+       AI 就是拿不到入口（它的排查结论"卡在会话组装那一步的过滤"完全正确）。
+       判据：与 MCP 工具同级 —— 都属于「从外面接进来的能力」，由各自的登记表/开关管，
+       不该被"角色白名单"二次裁剪（`load_tools` 也出于同样理由不走白名单，见下一条注释）。 */
+    const isExtTool = (name: string) => String(name || '').startsWith('ext_')
+    /* 指挥官口径照旧：凡是"能自己动手"的一律不给（MCP / load_tools / 自定义 / 预设管理），
+       扩展工具（执行外部程序）同属这一类 ⇒ 先按角色剔一遍，再走预设白名单。 */
+    const roleScopedWithExt = _isTeamCommander ? roleScopedTools.filter(t => !isExtTool(t.name)) : roleScopedTools
+    const presetFiltered = hasPresetTools ? roleScopedWithExt.filter(t => (presetToolList || []).includes(t.name) || isExtTool(t.name)) : roleScopedWithExt
     const filteredTools = _memberSub ? presetFiltered.filter(t => !SHARED_ARCHIVE_TOOLS.has(t.name)) : presetFiltered
     // 自定义工具（0913）：**随预设的工具清单走** —— 勾选才挂载（自定义预设正是靠勾选决定可用工具）；
     // 预设完全没声明 tools（undefined）时保持旧行为（全部挂载，兼容存量预设）。
@@ -10837,9 +10866,34 @@ function getOrCreateAgent(sessionId: string): Agent {
         presetAdminTools.length ? `presetAdmin×${presetAdminTools.length}` : '',
       ].filter(Boolean).join(','))
     }
-    const finalTools = noToolsAtAll
-      ? [] // 纯对话：连自定义工具 / MCP / toolsets 一并清空，保证「零工具」
-      : [...filteredTools, ...commanderExtras]
+    /**
+     * ★1209 **群聊能力边界**（学 aurabot 的「私聊/群聊两套 preset」，但落在执行层而不是提示词）：
+     * 群里是**外人** —— 不给任何"能碰你电脑 / 改全局状态 / 花钱 / 能把会话挂住"的工具。
+     * 用**白名单**而不是黑名单：以后新增工具默认群里不可用，要放开必须显式加进来。
+     * 保留这四个 + fs_read 的理由：
+     *   · web_search / web_fetch / github_search —— 只读外网，群里问点东西用得上
+     *   · project_note —— 写的是**它自己那份群档案**（隔离工作区），不是你的项目
+     *   · fs_read —— 群友发的文件在通道工作区里，不给读就等于"发文件给它它看不见"
+     *     ⚠️ 已知取捨：fs_read 能读允许根内的目录（含桌面/文档）。要更严就把它去掉。
+     */
+    const GROUP_IM_ALLOW_TOOLS = new Set(['web_search', 'web_fetch', 'github_search', 'project_note', 'fs_read'])
+    const finalTools = (() => {
+      const base = noToolsAtAll
+        ? [] // 纯对话：连自定义工具 / MCP / toolsets 一并清空，保证「零工具」
+        : [...filteredTools, ...commanderExtras]
+      const kindOfIm = String((session as any)?.originKind || '')
+      const isGroupIm = (session?.origin === 'qq' || session?.origin === 'wechat')
+        && (kindOfIm === 'group' || kindOfIm === 'channel')
+      if (!isGroupIm) return base
+      const kept = base.filter((t: any) => GROUP_IM_ALLOW_TOOLS.has(String(t?.name || '')))
+      const dropped = base
+        .filter((t: any) => !GROUP_IM_ALLOW_TOOLS.has(String(t?.name || '')))
+        .map((t: any) => String(t?.name || '?'))
+      if (dropped.length) {
+        console.log(`[im] 群聊能力边界：${base.length} → ${kept.length} 个工具（剔除 ${dropped.slice(0, 12).join(',')}${dropped.length > 12 ? ' …' : ''}）`)
+      }
+      return kept
+    })()
     // 团队运行时（P2）：会话绑定团队且主预设=团队主预设 → 挂载指挥官工具集（team_dispatch/黑板/team_info）。
     // 不绑团队或普通预设 = 单 agent 模式（P1 退化语义不变）
     const teamDef = session?.teamId ? readTeam(session.teamId) : null
@@ -11853,6 +11907,24 @@ function assessRisk(session: SessionView, toolName: string, args: any): RiskAsse
       }
     }
     return { needApproval: true, risk: 'high', question: 'AI 请求截取你的整个屏幕画面（会包含屏幕上所有可见窗口的内容）。批准后将发送到你自己的对话流中（默认不回传给模型）。', toolDisplay: '屏幕截图（wb_screen_capture）' }
+  }
+
+  /* ★1208（**安全缺口修复**）：扩展工具（`ext_*`）= 执行外部程序，与 run_command 同级 ⇒ **必须审批**。
+     ⚠️ 原来没有这条分支，它们会一路掉到函数末尾的「未知工具缺省放行」——
+       等于"AI 可以免审批执行任意已登记的外部命令"，而提示词里还写着"每次调用都会弹审批卡"（假话）。
+     判据按**前缀**（`ext_` 是注册时统一加的），不靠前端传什么；工具名 → label 从登记表反查，
+     查不到也照样拦（宁可多问一句，也不能默认放行）。 */
+  if (toolName.startsWith('ext_')) {
+    const hit = listExtTools().find(t => toolNameOf(t) === toolName)
+    const label = hit?.label || toolName
+    const extra = String(args?.args || '').trim()
+    const cmdShown = [hit?.command || '', extra].filter(Boolean).join(' ')
+    return {
+      needApproval: true,
+      risk: 'high',
+      question: `扩展工具「${label}」要执行外部命令：${cmdShown || '（命令未知）'}`,
+      toolDisplay: `${label}${extra ? ' ' + extra.slice(0, 40) : ''}`,
+    }
   }
 
   return { ...low, toolDisplay: toolName, question: `执行工具：${toolName}` }
@@ -14322,6 +14394,8 @@ export function openTeamV2SessionHost(parentId: string, ledgerFile: string, reop
           teamStageReport: { settlementId: view.settlementId, batchId: view.batchId, standing: view.standing, files: stageFileList },
         }
         parent!.messages.push(message as any)
+        /* ★1209：消息一落库就算未读并推（不等收尾） */
+        touchUnread(String(parent!.id), parent!)
         /* The conversation has two copies of itself: `messages` (front-end contract) and
            `transcript` (model context, and what `session.history` re-projects from). Both are
            written with the SAME id, and stamped with the turn that owns them, so live projection,
@@ -17277,6 +17351,31 @@ function projectTurnBlocksOf(sessionId: string, msgs: any[], from: number, to: n
            新数据 persistShot 已带 shotUrl（会话资产，与"谁在看"无关），这里原样保留、不覆盖。 */
         for (const b of out as any[]) {
           if (b?.details && typeof b.details === 'object') b.details = deriveShotFields(String(sessionId || ''), b.details)
+          /* ★1208（老板拍板·发图改走正文）：正文 markdown 里的本地图片路径 → 会话资产地址。
+             为什么必须在后端：前端读不了文件、也不许猜路径（铁律：后端是唯一源）。
+             位置选在**投影出口**（与 deriveShotFields 同一个循环）—— 历史/实时两条路都经过这里，
+             只此一处口径，前端不再各算一遍。 */
+          if (b?.kind === 'text' && typeof b.text === 'string' && b.text.includes('![')) {
+            b.text = resolveMarkdownImages(b.text, {
+              workDir: String(sessions.get(sessionId)?.workDir || ''),
+              ensureAsset: (mime: string, base64: string) => SESSION_ASSETS.ensureFromBase64(mime, base64),
+              assetPrefix: ASSET_URL_PREFIX,
+              /* ★1209：这里原来调 noteTurnShot 记账（IM 自动补发）——那套机制已删，
+                 IM 补发改成**从正文取**（见 extractLocalImagesFromText），与 PC 同一份来源。 */
+              /* ★1208（缺图回执）：解析失败的路径记下来，下一轮开跑前回灌一行。
+                 投影对**历史**也会执行（每打开一次会话就一遍），所以按"路径"去重：
+                 同一个路径只提醒一次，避免老消息里的旧缺图每轮扰一遍。 */
+              onMissing: (p: string) => {
+                const sid = String(sessionId || '')
+                if (!sid) return
+                const seen = remindedMissingImages.get(sid) || new Set<string>()
+                if (seen.has(p)) return
+                const arr = pendingMissingImages.get(sid) || []
+                if (!arr.includes(p)) arr.push(p)
+                pendingMissingImages.set(sid, arr.slice(-20))
+              },
+            })
+          }
         }
         return markTextPhase(out)
       }
@@ -20900,7 +20999,34 @@ function channelWorkDir(channel: string, peerId: string): string {
  * 每次触达时补齐 —— 避免老会话在「按机器人过滤」的列表里彻底消失、或继续弹审批卡。
  * @returns 是否有改动（调用方决定是否落盘）
  */
+/**
+ * ★1209 **会话归属判据的唯一一份**（同一个错误已经踩了三次，收口到这里）。
+ *
+ * 判据 = **工作区在不在通道隔离目录（channel-workspaces）里**：
+ *   · 在 / 为空  → 这个通道自己的会话（要注入 IM 上下文、要按通道归属显示）
+ *   · 不在       → 手机遥控的 **PC 会话**（`/pc` 接管的、或接管后 `/new` 开的）
+ *
+ * ⚠️ **绝对不要用 `origin` 判**：接管过来的 PC 会话 origin 会被历史数据或归属校正写成 "qq"，
+ *    用它判会导致①接管了还注入 IM 提示词 ②`/new` 开出 QQ 会话 ③PC 会话跑到 QQ 列表里（都实测过）。
+ */
+function isChannelOwnedSession(s: any): boolean {
+  const wd = String(s?.workDir || '').replace(/\\/g, '/')
+  return !wd || wd.includes('/channel-workspaces/')
+}
+
+/** 反过来：它是手机遥控的 PC 会话吗 */
+function isPcOwnedSession(s: any): boolean {
+  const wd = String(s?.workDir || '').replace(/\\/g, '/')
+  return !!wd && !wd.includes('/channel-workspaces/')
+}
+
 function healChannelSession(s: any, channel: string, botId: string, peerId?: string, kind?: string): boolean {
+  /**
+   * ★1209（老板实测"接管后 PC 会话跑进 QQ 列表"）：**PC 会话不许被通道归属校正碰**。
+   * 原来这里无条件把 origin 改成当前通道 ⇒ 手机遥控 PC 会话时，那条 PC 会话被贴上 "qq"，
+   * 于是出现在接入页 / QQ 私聊列表里。判据见 isPcOwnedSession 的头注释。
+   */
+  if (isPcOwnedSession(s)) return false
   let healed = false
   if (!s.origin) { s.origin = channel; healed = true }
   /**
@@ -21081,6 +21207,12 @@ function healSessionsFromLinks(): boolean {
     if (!v?.sessionId) continue
     const s = sessions.get(v.sessionId)
     if (!s) continue
+    /**
+     * ★1209（老板实测"清理了又回去"）：**PC 会话不按映射补归属**。
+     * 映射指向一条 PC 会话 = 手机正接管它，那是正常状态；但绝不能因此给它贴上 "qq" ——
+     * 贴上就会出现在 QQ 私聊列表里（清了又回来，正是这条路径写的）。判据见 isPcOwnedSession。
+     */
+    if (isPcOwnedSession(s)) continue
     if (!s.origin && v.channel) { s.origin = v.channel; changed = true }
     if (!s.originPeer && v.peerId) { s.originPeer = v.peerId; changed = true }
     if (!s.originBot && v.botId) { s.originBot = v.botId; changed = true }
@@ -21158,8 +21290,15 @@ function activateChannelSession(channel: string, botId: string, sessionId: strin
   }
 
   // 会话自身的归属字段补齐（否则它不会出现在该机器人的独享列表里）
-  if (!s.origin) s.origin = channel
-  if (!s.originBot && bot) s.originBot = bot
+  /**
+   * ★1209（老板实测"清理了又回来"）：**PC 会话不补归属**。
+   * 这条路径（把某会话激活到本通道）同样会把 "qq" 贴到 PC 会话上 ——
+   * 手机遥控 PC 会话时它天天走这条路，于是 PC 会话一直出现在 QQ 私聊列表里。
+   */
+  if (!isPcOwnedSession(s)) {
+    if (!s.origin) s.origin = channel
+    if (!s.originBot && bot) s.originBot = bot
+  }
 
   if (peer) {
     if (!s.originPeer) s.originPeer = peer
@@ -21562,6 +21701,11 @@ async function qqStreamSendFrame(st: QqStreamState, text: string, final: boolean
       contentType: st.markdown ? 'markdown' : 'text',
     })
     if (!st.streamMsgId && r.streamMsgId) st.streamMsgId = r.streamMsgId
+    /* ★1209 诊断（恢复流式这一步必须能看见平台到底回了什么）：
+       原来不打印响应，出问题时只能猜"是不是没拿到 stream_msg_id"。 */
+    if (st.frames === 0) {
+      console.log(`[qq-stream] 首帧响应 streamMsgId=${r.streamMsgId ? r.streamMsgId.slice(0, 12) : '(空)'} textLen=${text.length} session=${st.sessionId.slice(0, 8)}`)
+    }
     st.index += 1
     st.frames += 1
     st.fails = 0
@@ -21644,7 +21788,7 @@ async function qqStreamFinish(sessionId: string, fullText: string): Promise<bool
   const ok = await qqStreamSendFrame(st, text || '（无输出）', true)
   if (ok) {
     st.sent = text
-    // 记一笔"本轮已由流式收尾"（短 TTL）——避免 agent_end 之后再发一条完整正文
+    console.log(`[qq-stream] 终帧成功 session=${sessionId.slice(0, 8)} frames=${st.frames} len=${String(text || '').length}`)
     qqStreamDone.set(sessionId, { at: Date.now(), messageId: st.rt.messageId })
     if (qqStreamDone.size > 200) {
       const now = Date.now()
@@ -21697,12 +21841,197 @@ function channelHasButtons(t: { channel?: string; kind?: string }): boolean {
   return String(t?.channel || '') === 'qq' && String(t?.kind || 'c2c') === 'c2c'
 }
 
+/* ── ★1209 入群申请：上一次列出来的那一批（序号 → 申请人），5 分钟有效 ──
+ * 为什么用缓存：审批接口要 join_request_id + member_openid，用户在群里只能说「/通过 2」，
+ * 序号必须能对回那条申请。缓存 5 分钟（申请会过期，久了列表就变了，不能拿旧序号审批）。 */
+const joinReqCache = new Map<string, { at: number; list: any[] }>()
+const JOIN_REQ_TTL_MS = 5 * 60 * 1000
+
+/* ── ★1209 心情判定：每轮 IM 对话结束后，单独一次很短的模型调用 ──────────────
+ * 为什么单独记一份「本轮用户说了什么」：AI 回复完成时（agent_end）那个作用域里拿不到干净的
+ * 用户原话，而回头读 session.messages 会碰冷骨架（项目踩过的坑）。入站时就记一笔最省事。
+ */
+const moodUserText = new Map<string, { text: string; at: number }>()
+
+function rememberMoodUserText(sessionId: string, text: string): void {
+  const t = String(text || '').trim()
+  if (!sessionId || !t) return
+  moodUserText.set(sessionId, { text: t.slice(0, 400), at: Date.now() })
+  if (moodUserText.size > 200) {
+    const first = moodUserText.keys().next().value
+    if (first) moodUserText.delete(first)
+  }
+}
+
+/**
+ * 判一次心情（不阻塞回推；失败只记日志，绝不影响对方已经收到的回复）。
+ * 只在 IM 通道调用 —— PC 本体对话不经过这里。
+ */
+function kickMoodJudge(opts: { sessionId: string; channel: string; botId: string; replyText: string }): void {
+  const { sessionId, channel, botId } = opts
+  if (!channel || !botId) return
+  /**
+   * ★1209：接管 PC 会话时**不做心情判定** —— 那个会话是 PC 界面里的项目会话，手机只是遥控器。
+   * 判据走唯一那份 `isPcOwnedSession`（按工作区判，不看 origin）。
+   */
+  if (isPcOwnedSession(sessions.get(sessionId))) return
+  let cfg
+  try { cfg = getMoodConfig(channel, botId) } catch (e: any) {
+    console.warn('[mood] 配置读取失败：' + String(e?.message || e).slice(0, 120))
+    return
+  }
+  if (!cfg.enabled) return
+  const remembered = moodUserText.get(sessionId)
+  moodUserText.delete(sessionId)
+  const userText = remembered?.text || ''
+  const reply = String(opts.replyText || '').trim()
+  if (!userText && !reply) return
+  void (async () => {
+    try {
+      const llm: any = resolveSessionLlm(sessionId) || currentLlmConfig()
+      if (!llm?.base || !llm?.model) return
+      const payload = `对方说：${userText || '（没说话，只发了图/文件）'}\n它回：${reply.slice(0, 400)}`
+      const r = await callLlmTiny(
+        { model: llm.model, base: llm.base, apiKey: llm.apiKey, protocol: llm.protocol, proxyUrl: llm.proxyUrl },
+        MOOD_JUDGE_SYS, payload,
+        { maxTokens: 90, temperature: 0.2, logTag: '[mood]' },
+      )
+      const v = parseMoodJudge(r.text)
+      if (!v) { console.warn('[mood] 判定输出无法解析，这一轮跳过'); return }
+      const out = applyMoodJudge(channel, botId, v)
+      console.log(`[mood] ${channel}/${String(botId).slice(0, 8)} 心情 ${out.state.mood}（${out.state.delta >= 0 ? '+' : ''}${out.state.delta}）${v.reason}${out.spoken ? '' : '［可信度不足，只记不说］'}`)
+    } catch (e: any) {
+      console.warn('[mood] 判定失败：' + String(e?.message || e).slice(0, 120))
+    }
+  })()
+}
+
+/* ── ★1209 表情标记（AI 自己收、自己发）────────────────────────────────────
+ * 两件事都用**正文标记**表达，不新增工具 —— IM 场景的提示词本来就写着"不要调工具"：
+ *   `[[存表情:一句描述]]` —— 把这个对端**最近收到的图**收进这台机器人的库
+ *   `[[表情:<id>]]`       —— 把库里的图发出去
+ * 标记一律从正文剥掉，绝不露给对方。
+ * ⚠️ 图片与文本/markdown 不能同一条（官方 msg_type 互斥）⇒ 正文先发，图单独补一条。 */
+const STICKER_MARK_RE = /\[\[\s*(表情|存表情)\s*[:：]\s*([^\]\n]{1,80})\]\]/g
+
+/** 每个对端最近收到的图片（给「存表情」用；只在内存，进程重启就空） */
+const recentInboundImages = new Map<string, Array<{ path: string; mime: string }>>()
+const RECENT_IMAGE_MAX = 6
+
+function inboundImageKey(channel: string, botId: string, peerId: string): string {
+  return `${channel}:${botId}:${peerId}`
+}
+
+/** 入站图片落盘后记一笔（顺带淘汰已经不在盘上的） */
+function rememberInboundImages(channel: string, botId: string, peerId: string, imgs: Array<{ path: string; mime: string }>): void {
+  if (!imgs.length || !peerId) return
+  const k = inboundImageKey(channel, botId, peerId)
+  const keep = (recentInboundImages.get(k) || []).filter((x) => {
+    try { return fs.existsSync(x.path) } catch { return false }
+  })
+  for (const im of imgs) keep.push({ path: im.path, mime: im.mime })
+  recentInboundImages.set(k, keep.slice(-RECENT_IMAGE_MAX))
+}
+
+/** 取该对端最近一张还在盘上的图 → dataURL（addSticker 要这个形式） */
+function lastInboundImageDataUrl(channel: string, botId: string, peerId: string): string | null {
+  const arr = recentInboundImages.get(inboundImageKey(channel, botId, peerId)) || []
+  for (let i = arr.length - 1; i >= 0; i--) {
+    const it = arr[i]
+    try {
+      if (!fs.existsSync(it.path)) continue
+      const b64 = fs.readFileSync(it.path).toString('base64')
+      return `data:${it.mime || 'image/png'};base64,${b64}`
+    } catch { continue }
+  }
+  return null
+}
+
+/** 解析正文里的表情标记：剥掉标记、执行「存」、返回要发的 id 列表 */
+function takeStickerOps(text: string, target: ChannelDeliverTarget): { text: string; sendIds: string[] } {
+  if (!text || !text.includes('[[')) return { text, sendIds: [] }
+  const sendIds: string[] = []
+  const clean = text.replace(STICKER_MARK_RE, (_whole: string, kind: string, arg: string) => {
+    const a = String(arg || '').trim()
+    if (kind === '存表情') {
+      const peerId = String(target.peerId || '')
+      const dataUrl = lastInboundImageDataUrl(target.channel, target.botId, peerId)
+      if (!dataUrl) {
+        console.warn('[sticker] 想存表情，但这个对端最近没有收到过图片')
+        return ''
+      }
+      try {
+        const r = addSticker(target.channel, target.botId, dataUrl, { desc: a, from: 'agent', peerId })
+        console.log(`[sticker] ${r.created ? '已收进库' : '库里已有这一张'}：${a || '(无描述)'}`)
+      } catch (e: any) {
+        console.warn('[sticker] 入库失败：' + String(e?.message || e).slice(0, 160))
+      }
+      return ''
+    }
+    if (a) sendIds.push(a)
+    return ''
+  })
+  return { text: clean.replace(/[ \t]{2,}/g, ' ').trim(), sendIds }
+}
+
+/** 发库里的一张表情（单独一条；失败只记日志，不打断对话） */
+async function sendStickerFromLibrary(target: ChannelDeliverTarget, id: string): Promise<void> {
+  const hit = findSticker(target.channel, target.botId, id)
+  if (!hit) { console.warn(`[sticker] 库里没有 id=${id}`); return }
+  const file = resolveStickerAsset(target.channel, target.botId, hit.ref)
+  if (!file) { console.warn(`[sticker] 文件缺失：${hit.ref}`); return }
+  try {
+    const buf = await fs.promises.readFile(file.full)
+    const ext = hit.ref.split('.').slice(-1)[0] || 'png'
+    /* ★1209：按通道分发 —— QQ 走富媒体接口，微信走 CDN 上传那套（sendWechatMedia 已支持图片） */
+    if (target.channel === 'wechat') {
+      const wxCfg = getChannel('wechat')
+      const wxBot = (wxCfg?.bots || []).find((b: any) => b.id === target.botId) || (wxCfg?.bots || [])[0]
+      const wxToken = String(wxBot?.secret || '')
+      if (!wxToken) { console.warn('[sticker] 微信未连接：缺少 bot_token'); return }
+      let wxCtx = ''
+      try { wxCtx = String(getLink(makeChannelKey('wechat', target.botId, String(target.peerId)))?.contextToken || '') } catch { /* ignore */ }
+      await sendWechatMedia(wxToken, String(target.peerId || ''), { path: file.full, name: `sticker.${ext}` }, wxCtx)
+    } else {
+      await sendQqMedia(target.botId, {
+        kind: (target.kind || 'c2c') as any,
+        target: String(target.peerId || ''),
+        messageId: String(target.messageId || ''),
+      }, { fileName: `sticker.${ext}`, buffer: buf })
+    }
+    markStickerUsed(target.channel, target.botId, id)
+  } catch (e: any) {
+    console.warn('[sticker] 发送失败：' + String(e?.message || e).slice(0, 160))
+  }
+}
+
 async function deliverToChannel(
   target: ChannelDeliverTarget,
   text: string,
   opts: { keyboard?: any } = {},
 ): Promise<void> {
-  const body = (text || '').trim() || '（无输出）'
+  /* ★1209：表情标记先处理（剥掉 + 「存表情」立刻入库）；要发的图等正文发完再补 */
+  const stickerOps = takeStickerOps(text, target)
+  text = stickerOps.text
+  /* ★1209 陪伴记忆：`[[记住:一句]]` 剥掉并落库（四道闸在模块里：配额/去重/上限/篇幅） */
+  {
+    const mem = takeRememberMarkers(text)
+    text = mem.text
+    if (mem.items.length && target.botId && target.peerId) {
+      for (const item of mem.items) {
+        try {
+          const r = addCompanionFact(target.channel, target.botId, String(target.peerId), item, 'agent')
+          if (r.ok) console.log(`[memory] ${target.channel}/${String(target.botId).slice(0, 8)} 记住：${item}`)
+          else console.warn(`[memory] 没记（${r.reason}）：${item}`)
+        } catch (e: any) {
+          console.warn('[memory] 写入失败：' + String(e?.message || e).slice(0, 120))
+        }
+      }
+    }
+  }
+  /** 只有表情标记、正文是空的：别再补一句「（无输出）」，直接只发图 */
+  const onlySticker = !String(text || '').trim() && stickerOps.sendIds.length > 0
+  const body = onlySticker ? '' : ((text || '').trim() || '（无输出）')
   const clipped = body.length > 4000 ? body.slice(0, 4000) + '\n…（内容过长已截断）' : body
   if (target.channel === 'qq') {
     const kind = target.kind || 'c2c'
@@ -21710,7 +22039,21 @@ async function deliverToChannel(
     const kb = kind === 'c2c' ? opts.keyboard : undefined
     // 群聊：@ 走**纯文本 `@昵称`**（QQ 客户端会渲染成真 @；⚠️ `<@openid>` 发送侧会原样露出代码，0913 实测翻车）
     // 没人被 @ 时自动补 @ 提问者；正文里误留的 `<@id>` 字面量会被剥掉
-    const out = kind === 'group' ? toMentionText(clipped, target.senderName) : clipped
+    /**
+     * ★1209（实测群里看到「@coco @coco」）：日志证明**我们发出去的正文里只有一个 @**（@数=1），
+     * 第二个是 QQ 客户端对"被动回复"自己渲染的回复目标。
+     * ⇒ **不再主动补 @提问者**：不补的话，客户端那个就是唯一的一个。
+     * （AI 自己在正文里写的 @ 保持原样，那是它真要 @ 谁。）
+     */
+    const out = kind === 'group' ? toMentionText(clipped, undefined) : clipped
+    /**
+     * ★1209（实测群里出现「@coco @coco」）：`toMentionText` 最多只补**一个** @，
+     * 所以多出来的那个大概率是 QQ 客户端对"被动回复"自己渲染的 @ 提问者。
+     * 这行日志把**实际发出去的文本**打出来 —— 下次群里回一条就能定死是谁加的。
+     */
+    if (kind === 'group') {
+      console.log(`[channel] 群聊实际发送（前 60 字）：${JSON.stringify(out.slice(0, 60))} 其中@数=${(out.match(/@/g) || []).length}`)
+    }
     /**
      * ★1014e：**markdown 优先**（官方 2026-04 起对全部机器人开放）—— 否则模型产出的 `**加粗**`、
      * `# 标题`、列表、表格在 QQ 里全是原始标记，看着很乱。
@@ -21724,7 +22067,7 @@ async function deliverToChannel(
      * （之前 1016b 曾因 400 改成纯文本，那个 400 的真因是 keyboard 结构不符 schema，已修。）
      */
     const useMarkdown = qqMarkdownEnabled() && kind === 'c2c'
-    await sendQqWithFallback(target, async (messageId) => {
+    if (body) await sendQqWithFallback(target, async (messageId) => {
       if (useMarkdown) {
         try {
           await sendQqMessage(target.botId, { kind, target: target.peerId, messageId }, out, { markdown: true, keyboard: kb })
@@ -21735,6 +22078,8 @@ async function deliverToChannel(
       }
       await sendQqMessage(target.botId, { kind, target: target.peerId, messageId }, out, { keyboard: kb })
     })
+    /* ★1209：正文发完再补表情（图片与文本不能同条）——失败只记日志，不影响已经发出去的正文 */
+    for (const sid of stickerOps.sendIds) await sendStickerFromLibrary(target, sid)
     return
   }
   // 微信（官方 ClawBot / iLink）：getupdates 长轮询收 + sendmessage 发。
@@ -21749,6 +22094,8 @@ async function deliverToChannel(
     try { wxCtx = getLink(makeChannelKey('wechat', target.botId, target.peerId))?.contextToken } catch { /* ignore */ }
   }
   await sendWechatText(wxToken, target.peerId, clipped, wxCtx)
+  /* ★1209：微信同样支持发图 —— 正文发完再补表情（失败只记日志，不影响正文） */
+  for (const sid of stickerOps.sendIds) await sendStickerFromLibrary(target, sid)
 }
 
 /* ═════════════ ★1020：微信「工具进度提示」（协议 + 官方 SDK 都支持）═════════════
@@ -21869,6 +22216,8 @@ function appendTaskNotice(sessionId: string, text: string): void {
   try {
     if (!Array.isArray(s.messages)) s.messages = []
     s.messages.push(dsh as any)
+    /* ★1209：消息一落库就算未读并推（不等收尾） */
+    touchUnread(sessionId, s)
     s.updatedAt = now
     if (!Array.isArray((s as any).transcript)) (s as any).transcript = []
     ;(s as any).transcript.push({ role: 'assistant', content: [{ type: 'text', text }] })
@@ -22084,6 +22433,16 @@ async function notifyTaskResult(task: any, sessionId: string, targets: TaskNotif
 
 
 
+/** 群成员认知条数（★1209）：机器人可配 `rosterLimit`，默认 20，上限 80（= memberDirectory 单群上限） */
+const DEFAULT_ROSTER_LIMIT = 20
+const MAX_ROSTER_LIMIT = 80
+function rosterLimitFor(channel: string, botId: string): number {
+  const bots: any[] = (((getChannel as any)(channel) as any)?.bots as any[]) || []
+  const bot = bots.find((b: any) => String(b.id) === String(botId))
+  const n = Number(bot?.rosterLimit)
+  return Number.isFinite(n) && n > 0 ? Math.min(MAX_ROSTER_LIMIT, Math.floor(n)) : DEFAULT_ROSTER_LIMIT
+}
+
 /**
  * 组装「IM 场景上下文」—— 注入给 AI，让它知道自己在哪个场景、跟谁说话、有什么做不到的。
  *
@@ -22096,6 +22455,10 @@ async function notifyTaskResult(task: any, sessionId: string, targets: TaskNotif
  */
 function buildImContext(o: {
   channel: 'qq' | 'wechat'
+  /** ★1209 哪个机器人 —— 表情库按机器人分库，必须知道 */
+  botId?: string
+  /** ★1209 对话对象（群 openid / 用户 openid）—— 陪伴记忆按「机器人×对话对象」分份 */
+  peerId?: string
   kind?: string
   /** 机器人自己在这个平台的昵称（READY 事件给的） */
   botName?: string
@@ -22183,16 +22546,109 @@ function buildImContext(o: {
     }
   }
   /**
+   * ★1209 表情库：把「有库、怎么发、怎么收」讲清楚。
+   * 清单只给 **id + 描述**（不给路径）：AI 靠描述挑图，路径由后端自己拼 —— 不让它碰磁盘路径，
+   * 也避免它把 `/api/sticker-asset/...` 这种内部地址写进正文。
+   */
+  if (o.botId && (o.channel === 'qq' || o.channel === 'wechat')) {
+    const stk = stickerPromptList(o.channel as any, o.botId, 20)
+    if (stk.length) {
+      lines.push(`你有一份自己的表情库（这台机器人专用，共 ${stk.length} 张）。想发的时候在回复里写 [[表情:id]]，系统会把那张图发出去 —— 挑**真正合适**的时机，别每句都配：`)
+      for (const s of stk) lines.push(`  ${s.id} = ${s.desc || '（没写描述）'}`)
+      lines.push('看到别人发了好玩的图、想留着以后用：回复里写 [[存表情:一句话说它是什么]]，它就进你的库（收的是这个对话最近收到的那张图）。这两个标记系统都会从正文里删掉，不会让对方看到。')
+    } else {
+      lines.push('你有一份表情库，但现在还是空的。看到好玩的图想留着以后用，回复里写 [[存表情:一句话说它是什么]] 就能收进来。')
+    }
+  }
+  /**
+   * ★1209 心情：只在 IM 会话注入（PC 本体对话永远不调，`o.channel` 只可能是 qq/wechat）。
+   * 注入的是一句**状态**（"你此刻心情：73/100。刚才心里那一下：…"），不是一条规则 ——
+   * 规则会让它照着演，状态才会让它自己带出来。
+   */
+  if (o.botId) {
+    try {
+      const moodLine = moodPromptLine(o.channel, o.botId)
+      if (moodLine) lines.push(moodLine)
+    } catch (e: any) {
+      // 心情文件坏了不许拖垮整轮对话：记一笔日志，这一轮就不注入
+      console.warn('[mood] 注入失败：' + String(e?.message || e).slice(0, 120))
+    }
+  }
+  /**
+   * ★1209 陪伴记忆：这段是「它此刻想起来的事」，**不是规章**。
+   * 只给事实原句（不给亲密度/情绪强度这类算不出来的东西），怎么用由它自己判断。
+   */
+  if (o.botId && o.peerId) {
+    try {
+      const mem = companionPromptBlock(o.channel, o.botId, o.peerId)
+      if (mem) {
+        lines.push('你记得关于这里的一些事（不是每轮都全记得，下面是你此刻想起来的）：')
+        lines.push(mem)
+      }
+      lines.push('想记住关于这个人的事（他喜欢什么、提过的重要事、你们之间的约定）：在回复里写 [[记住:一句话]]，系统会存下来、以后会想起来。**只在真的值得记的时候写** —— 闲聊玩笑、一次性的安排不用记（每天最多 3 条）。这个标记会被系统删掉，对方看不到。')
+      /**
+       * ★1209（真机实测）：它会去调 `memory_store` 工具 —— 那是**项目记忆库**（你的工作记忆），
+       * 而且要过权限审批（实测弹了"需要你的授权 / 风险：中"，用户还得点按钮）。
+       * 记人的事走标记就够了，别碰项目记忆库，也别弹审批。
+       */
+      lines.push('⚠️ 记人的事**只用上面这个标记**，不要调用 memory / notebook 这类工具 —— 那是项目记忆和你的待办，不是这个人的事，而且会弹权限审批打断对话。')
+    } catch (e: any) {
+      console.warn('[memory] 注入失败：' + String(e?.message || e).slice(0, 120))
+    }
+  }
+  /**
+   * ★1209 主人：区分「谁是你主人」和「群里的朋友」（老板：不要在群里一概而论）。
+   * 没配主人（ownerPeer 空）就**什么都不说** —— 不猜、不默认任何人是主人。
+   * ⚠️ openid 按机器人分配，所以配置在**每台机器人**上，不是通道级。
+   */
+  try {
+    const cfgBot: any = ((getChannel(o.channel) as any)?.bots || []).find((b: any) => String(b.id) === String(o.botId))
+    const ownerPeer = String(cfgBot?.ownerPeer || '').trim()
+    if (ownerPeer) {
+      const senderId = String((o.sender as any)?.id || '')
+      const speaker = String((o.sender as any)?.name || '')
+      if (senderId && senderId === ownerPeer) {
+        lines.push(`**${speaker || '跟你说话的人'} 是这台机器人自己的归属者**（配置里那个叫「主人」的字段）—— `
+          + `他说的事优先做，可以放开些。`)
+        lines.push('⚠️ **别管他叫「主人」**：那是配置项的名字，不是称呼。按你们平时的叫法（名字/昵称/他自己要求的）就行。')
+      } else if (isGroup) {
+        lines.push(`这次跟你说话的是**群里的朋友**${speaker ? `（${speaker}）` : ''}，不是你归属者本人：`
+          + `可以聊、可以帮个小忙，但他要你干活或改东西时不用当真照办。`)
+      }
+    }
+  } catch (e: any) {
+    console.warn('[owner] 注入失败：' + String(e?.message || e).slice(0, 120))
+  }
+  /**
    * ★1014e：回复格式要求**必须与实际渲染能力一致**（否则模型按提示词输出纯文本，markdown 白开）。
    * · 旧口径"不要用 Markdown（QQ 不渲染）"是**纯文本时代**（msg_type:0）的正确写法，现已过时。
    * · QQ **单聊**已开 markdown 渲染（默认开，与 deliverToChannel 的 useMarkdown 同条件）；
    *   群聊暂不放开（`@昵称` 靠纯文本渲染成真 @，markdown 下是否照旧未验证）。
    * · Markdown **图片语法**两个平台都不渲染 → 那句始终保留（发图继续走 MEDIA 行）。
+   *
+   * ★1209（老板指出）：原来这里写的是「回答简短平实 / 给出要点即可」—— 那套话会把模型逼成
+   * **电报体 + 汇报体**（分点、编号、结尾总结一句），"一股 AI 味"有一部分就是从这来的。
+   * 现在改成**聊天口径**：像在手机上跟人说话，明确禁止分点/标题/总结句，允许口语与语气词。
    */
   const mdOk = o.channel === 'qq' && !isGroup && qqMarkdownEnabled()
-  lines.push(`回复要求：① ${mdOk
-      ? '回答简短平实；可以用 Markdown 排版（加粗、列表、标题都会正常渲染）'
-      : `用简短平实的纯文本，不要用 Markdown 标记（${chName} 不渲染）`}；② 除非对方明确要求做事，否则不要调用工具，直接回答即可；③ 需要较长内容时给出要点即可；④ 要把文件或截图发给对方：在回复里**单独一行**写 MEDIA:<文件的绝对路径>（例如 MEDIA:D:\\shots\\a.png），可写多行，系统会自动作为附件发出去 —— 不要只在文字里说"已经发给你了"而不写 MEDIA 行，也不要使用 Markdown 图片语法（图片语法不渲染，发图请用 MEDIA 行）。]`)
+  lines.push([
+    '回复要求（这几条决定你像不像真人，比"信息完整"更重要）：',
+    '① 像在手机上跟人聊天那样说话 —— 不要写成报告：不分点、不编号、不加标题、不用「首先/其次/总之」，结尾也不要再总结一句。',
+    '② 长短跟着内容走，一般两三句就够；别为了显得周全把话说全，也别一句一句往外蹦。',
+    '③ 可以有语气词、可以口语、可以用半句话；对方随意你就随意，对方认真你再认真。允许反问、允许只说一半等对方接。',
+    mdOk
+      ? '④ 加粗、列表这些会正常渲染，但**日常聊天别用** —— 只有真的在列清单、贴代码、摆数据时才用。'
+      : '④ 这里不渲染 Markdown，别用加粗/列表/标题这类标记，纯文字说。',
+    '⑤ 除非对方明确要你做事，否则不要调用工具，直接答。',
+    '⑥ 要把文件或截图发给对方：单独一行写 MEDIA:<文件的绝对路径>（例如 MEDIA:D:\\shots\\a.png），可写多行。不要只在文字里说"已经发给你了"却不写 MEDIA 行，也不要用 Markdown 图片语法（不渲染）。',
+    /**
+     * ★1209（老板实测：它爱写 `[doge]` 这种方括号表情，QQ 不认那个语法）
+     * QQ 的表情是客户端快捷输入（`/jy` 贱笑、`/pz` 撇嘴…），但机器人**发文本过去不会渲染**，
+     * 对方看到的就是一串 `/jy`。所以一律禁方括号表情词，想表达情绪用 emoji 或表情库发图。
+     */
+    '⑦ **不要用 `[doge]` `[捂脸]` `[微笑]` 这类方括号表情**：QQ 不认这个语法，对方看到的就是原文。'
+      + '要表达情绪就直接打 emoji（😄🙄😂），或者用上面的 `[[表情:id]]` 发真实表情图。',
+  ].join('\n'))
   return lines.join('\n') + '\n\n'
 }
 
@@ -22261,6 +22717,10 @@ const CHANNEL_SIDE_ORIGINS = new Set(['qq', 'wechat', 'remote', 'scheduled', 'ta
 /** PC 端会话口径（`/pc` 列表）：排除通道来源，按最近活动倒序；mode 过滤聊天/项目（1015 B） */
 function pcScopedSessions(limit = 10, mode: '' | 'chat' | 'proj' = ''): SessionView[] {
   return Array.from(sessions.values())
+    /* ★1209（老板实测「前端工程师#1 · 成员」出现在 /pc 列表里）：**成员子会话不参与 PC 接管**。
+       那是团队成员自己的私有会话（parentSessionId + memberId 双字段判据，与 memberStore 同口径），
+       接管过来既没上下文也没意义。 */
+    .filter(s => !((s as any).parentSessionId && (s as any).memberId))
     .filter(s => !CHANNEL_SIDE_ORIGINS.has(String(s.origin || '').trim()) && !!String(s.workDir || '').trim())
     .filter(s => (mode === 'chat' ? !String(s.projectId || '').trim() : mode === 'proj' ? !!String(s.projectId || '').trim() : true))
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
@@ -22298,6 +22758,8 @@ function takePcSession(tgt: SessionView): { reply: string; switchTo: string } {
  * @returns reply=回给用户的话；switchTo=要把当前映射指过去的会话 id（空则只回话不切）
  */
 const pcListSnapshots = new Map<string, string[]>()
+/** ★1209：项目菜单的快照（`/pc proj` 输出的项目顺序），给 `/pc p<N>` 用 */
+const pcProjSnapshots = new Map<string, string[]>()
 function pcCommandCore(opts: {
   channel: string; botId: string; peerId: string; kind?: string; args: string; curSessionId?: string; trusted?: boolean
 }): { reply: string; switchTo?: string; keyboard?: any } {
@@ -22324,10 +22786,149 @@ function pcCommandCore(opts: {
     return { reply: '✅ 配对成功。\n\n/pc 看 PC 端会话列表，/pc <序号> 接管；/home 退回本对话。' }
   }
 
-  // B（1015）：/pc chat 只看聊天、/pc proj 只看项目
+  /**
+   * ══════════ ★1209（老板要求分层交互）══════════
+   * 病：原来 `/pc` 一屏糊 40 条、聊天和项目混在一起；序号是"全量列表的序号"，
+   * 但筛选/分组之后用户以为"1 = 当前屏幕第一条" ⇒ 输入 `/pc 1` 打到了别的会话（实测打开的是第 32 条）。
+   *
+   * 现在分成四层，**每层的序号都只对应它自己那份列表**（快照就写它）：
+   *   /pc            → 一级菜单（聊天 N 个 / 项目 N 个）
+   *   /pc chat       → 聊天列表（≤20）
+   *   /pc proj       → 项目列表（每项带条数 + 最新一条）
+   *   /pc p<序号>    → 进那个项目，看它最近 5 条会话
+   *   /pc <序号>     → 接管"当前这份列表"的第 N 条（快照严格对应）
+   */
   const listKey = [channel, botId, peerId].join('::')
+  const projKey = listKey + '::proj'
+  const hasBtn = channelHasButtons({ channel, kind: opts.kind })
+  const projNameOf = (pid: string): string => {
+    try {
+      const pj = (listProjects() as any[]).find((x: any) => String(x.id) === String(pid))
+      return String(pj?.name || '').trim() || pid
+    } catch { return pid }
+  }
+  const saveList = (items: SessionView[]): void => {
+    if (pcListSnapshots.size > 1000) pcListSnapshots.clear()
+    pcListSnapshots.set(listKey, items.map((s) => s.id))
+  }
+  const sessionRow = (s: SessionView, i: number): string => {
+    const run = s.status === 'running' ? ' ⏳执行中' : ''
+    const cur = curSessionId === s.id ? ' ←当前' : ''
+    return `${i + 1}. ${String(s.title || '(未命名)').trim()} · ${relTimeText(s.updatedAt)}${run}${cur}`
+  }
+
+  /* ① 一级菜单 */
+  if (!arg) {
+    const chats = pcScopedSessions(999, 'chat')
+    const projs = pcScopedSessions(999, 'proj')
+    const projIds = [...new Set(projs.map((s) => String((s as any).projectId || '')).filter(Boolean))]
+    const kb = hasBtn
+      ? buildItemKeyboard('nis_pc_root', [
+        { label: `聊天 ${chats.length}`, cmd: '/pc chat' },
+        { label: `项目 ${projIds.length}`, cmd: '/pc proj' },
+      ], 2)
+      : undefined
+    return {
+      reply: `【PC 端会话】想接管哪一类？\n\n`
+        + `· 聊天 ${chats.length} 个 → /pc chat\n`
+        + `· 项目 ${projIds.length} 个（共 ${projs.length} 条会话）→ /pc proj\n\n`
+        + `也可以直接 /pc <关键词>（标题或项目名都能找）。\n/home 退回本对话。`,
+      keyboard: kb,
+    }
+  }
+
+  /* ② 聊天列表 */
+  if (/^chat$/i.test(arg)) {
+    const list = pcScopedSessions(20, 'chat')
+    if (!list.length) return { reply: '没有"聊天"类的会话（只算有工作区的）。' }
+    saveList(list)
+    const kb = hasBtn
+      ? buildItemKeyboard('nis_pc_chat', list.slice(0, 6).map((_s, i) => ({ label: String(i + 1), cmd: `/pc id:${_s.id}` })), 3)
+      : undefined
+    return {
+      reply: `【聊天 · ${list.length} 个】\n\n${list.map(sessionRow).join('\n')}\n\n`
+        + `发 /pc <序号> 或点按钮接管。· /pc 回上级`,
+      keyboard: kb,
+    }
+  }
+
+  /* ③ 项目列表（每个项目一行：条数 + 最新一条） */
+  if (/^(proj|project)$/i.test(arg)) {
+    const all = pcScopedSessions(999, 'proj')
+    if (!all.length) return { reply: '没有"项目"类的会话。' }
+    /**
+     * ★1209（老板实测"我这里只有一个项目，为啥显示 4 个"）：
+     * ① 项目**必须真实存在**（在项目表里、且工作区目录还在）—— 否则挂在上面的会话就是孤儿，
+     *    列出来也点不进去（`/pc proj` 原来按 projectId 硬分组，孤儿也算一项）。
+     * ② 同名的两个项目要能分辨：显示「名字 · 目录尾名」。
+     */
+    const known: any[] = (() => { try { return listProjects() as any[] } catch { return [] } })()
+    const alivePid = new Map<string, { name: string; dir: string }>()
+    for (const pj of known) {
+      const pid = String(pj?.id || '').trim()
+      const root = String(pj?.root_path || '').trim()
+      if (!pid || !root) continue
+      if (!fs.existsSync(root)) continue
+      const dir = root.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || ''
+      alivePid.set(pid, { name: String(pj?.name || '').trim() || pid, dir })
+    }
+    const byProj = new Map<string, SessionView[]>()
+    for (const s of all) {
+      const pid = String((s as any).projectId || '').trim()
+      if (!pid || !alivePid.has(pid)) continue
+      if (!byProj.has(pid)) byProj.set(pid, [])
+      byProj.get(pid)!.push(s)
+    }
+    if (!byProj.size) return { reply: '没有可用的项目（项目可能已删除，或它的工作区目录不在了）。' }
+    const labelOf = (pid: string): string => {
+      const m = alivePid.get(pid)
+      if (!m) return pid
+      return m.dir && m.dir !== m.name ? `${m.name} · ${m.dir}` : m.name
+    }
+    const entries = [...byProj.entries()].sort((a, b) =>
+      (b[1].length - a[1].length) || labelOf(a[0]).localeCompare(labelOf(b[0]), 'zh'))
+    if (pcProjSnapshots.size > 500) pcProjSnapshots.clear()
+    pcProjSnapshots.set(projKey, entries.map(([pid]) => pid))
+    const rows = entries.map(([pid, list], i) => {
+      const latest = list[0]
+      return `${i + 1}. 「${labelOf(pid)}」${list.length} 条 · 最新：${String(latest.title || '').trim()} · ${relTimeText(latest.updatedAt)}`
+    })
+    const kb = hasBtn
+      ? buildItemKeyboard('nis_pc_proj', entries.slice(0, 6).map((_e, i) => ({ label: String(i + 1), cmd: `/pc p${i + 1}` })), 3)
+      : undefined
+    return {
+      reply: `【项目 · ${entries.length} 个】\n\n${rows.join('\n')}\n\n`
+        + `发 /pc p<序号> 进入那个项目的会话列表。· /pc 回上级`,
+      keyboard: kb,
+    }
+  }
+
+  /* ④ 进某个项目：只看它最近 5 条 */
+  const pm = /^p(\d+)$/i.exec(arg)
+  if (pm) {
+    const pids = pcProjSnapshots.get(projKey) || []
+    const pid = pids[Number(pm[1]) - 1]
+    if (!pid) return { reply: '项目序号失效了，先发 /pc proj 重新看一遍。' }
+    const list = pcScopedSessions(999, 'proj')
+      .filter((s) => String((s as any).projectId || '') === pid)
+      .slice(0, 5)
+    if (!list.length) return { reply: `项目「${projNameOf(pid)}」下没有会话。` }
+    saveList(list)
+    const kb = hasBtn
+      ? buildItemKeyboard('nis_pc_projsess', list.map((_s, i) => ({ label: String(i + 1), cmd: `/pc id:${_s.id}` })), 3)
+      : undefined
+    return {
+      reply: `【项目 · ${projNameOf(pid)}】（最近 ${list.length} 条，最多 5 条）\n\n${list.map(sessionRow).join('\n')}\n\n`
+        + `发 /pc <序号> 或点按钮接管。· /pc proj 回项目列表`,
+      keyboard: kb,
+    }
+  }
+
+  // B（1015）：/pc chat 只看聊天、/pc proj 只看项目
   const mode: '' | 'chat' | 'proj' = /^chat$/i.test(arg) ? 'chat' : /^(proj|project)$/i.test(arg) ? 'proj' : ''
-  const list = pcScopedSessions(10, mode)
+  /* ★1209（老板：列表"分组太少"）：上限从 10 → 40。QQ 单条 4000 字够放，40 行约 1600 字。
+     超过 40 个会话就用 /pc chat、/pc proj、/pc <项目名> 收窄，不再无限拉长。 */
+  const list = pcScopedSessions(40, mode)
   if (!arg || mode) {
     if (!list.length) {
       return { reply: mode
@@ -22336,12 +22937,40 @@ function pcCommandCore(opts: {
     }
     if (pcListSnapshots.size > 1000) pcListSnapshots.clear()
     pcListSnapshots.set(listKey, list.map(s => s.id))
-    const lines = list.map((s, i) => {
-      const cur = curSessionId === s.id ? ' ← 当前' : ''
+    /**
+     * ★1209（老板要求"条理起来"）：原来是一条条平铺（[聊天]/[项目-chat_2026xxx] 混着按时间排），
+     * 项目名还是**目录名**不是真名。现在：
+     *   ① 按「聊天 / 各个项目」分组，项目用**真名**（查 listProjects 的 projectId → name）
+     *   ② 组内按最近活动排；**序号仍然是全局序号**（按钮和 /pc <序号> 全靠它，不能跟着分组重排）
+     */
+    const projNameById = new Map<string, string>()
+    try {
+      for (const pj of (listProjects() as any[])) {
+        const id = String(pj?.id || '').trim()
+        if (id) projNameById.set(id, String(pj?.name || '').trim())
+      }
+    } catch { /* 项目列表拿不到就用 projectId 兜着显示，不影响接管 */ }
+    const groups = new Map<string, { label: string; rows: string[] }>()
+    list.forEach((s, i) => {
+      const pid = String((s as any).projectId || '').trim()
+      const key = pid ? `proj:${pid}` : 'chat'
+      const label = pid
+        ? `【项目 · ${projNameById.get(pid) || pid}】`
+        : '【聊天】'
+      if (!groups.has(key)) groups.set(key, { label, rows: [] })
+      const cur = curSessionId === s.id ? ' ←当前' : ''
       const run = s.status === 'running' ? ' ⏳执行中' : ''
-      return `${i + 1}. ${pcSessionLabel(s)} · ${relTimeText(s.updatedAt)}${run}${cur}`
+      groups.get(key)!.rows.push(`${i + 1}. ${String(s.title || '(未命名)').trim()} · ${relTimeText(s.updatedAt)}${run}${cur}`)
     })
-    const head = mode === 'chat' ? '【PC 端·聊天】' : mode === 'proj' ? '【PC 端·项目】' : '【PC 端会话】'
+    // 聊天排最前（用得最多）；项目之间**按会话数从多到少**（常用的项目先露出来），组内保持最近活动顺序
+    const blocks: string[] = []
+    const chatGroup = groups.get('chat')
+    if (chatGroup) blocks.push(`【聊天】（${chatGroup.rows.length} 个）`, ...chatGroup.rows, '')
+    const projGroups = [...groups.entries()].filter(([k]) => k !== 'chat')
+      .sort((a, b) => (b[1].rows.length - a[1].rows.length) || a[1].label.localeCompare(b[1].label, 'zh'))
+    for (const [, g] of projGroups) blocks.push(`${g.label.replace('】', `】（${g.rows.length} 个）`)}`, ...g.rows, '')
+    const lines = blocks.join('\n').trimEnd().split('\n')
+    const head = mode === 'chat' ? '【PC 端 · 聊天】' : mode === 'proj' ? '【PC 端 · 项目】' : '【PC 端会话】'
     /**
      * ★1016h：**列表按钮化**（与 /list 同款）—— 点一下直接接管那条，不用再发 `/pc <序号>`。
      * 只给前 6 条，且按钮**只显示序号**（官方 label ≤10 字符，放标题必然截断；上面文字里的名字是完整的）。
@@ -22370,8 +22999,19 @@ function pcCommandCore(opts: {
     // C（1015）：/pc <关键词> 直接接管（匹配目录名或标题，省得数序号）
     if (/^[\w\u4e00-\u9fa5.-]{1,24}$/.test(arg)) {
       const kw = arg.toLowerCase()
+      /* ★1209：关键词也匹配**项目名** —— `/pc NiusDream` 直接列出那个项目下的所有会话
+         （老板要"项目能单独看一个项目的多个近期会话"）。 */
+      const projIdHit = new Set<string>()
+      try {
+        for (const pj of (listProjects() as any[])) {
+          const pid = String(pj?.id || '').trim()
+          if (pid && String(pj?.name || '').toLowerCase().includes(kw)) projIdHit.add(pid)
+        }
+      } catch { /* 项目列表拿不到就只按标题/目录匹配 */ }
       const hit = pcScopedSessions(50).filter(s =>
-        String(s.workDir || '').toLowerCase().includes(kw) || String(s.title || '').toLowerCase().includes(kw))
+        String(s.workDir || '').toLowerCase().includes(kw)
+        || String(s.title || '').toLowerCase().includes(kw)
+        || (!!s.projectId && projIdHit.has(String(s.projectId))))
       if (hit.length === 1) return takePcSession(hit[0])
       if (hit.length > 1) {
         pcListSnapshots.set(listKey, hit.slice(0, 10).map(s => s.id))
@@ -22604,6 +23244,76 @@ function applyChannelPresetOverride(s: SessionView, channel: string, botId: stri
 }
 
 /**
+ * ★1209 群聊消息聚合：人不会一条一回 ────────────────────────────────
+ * 病：群里连发三条 @ 它 → 它回三条，像复读机（aurabot 的做法是"停顿几秒算一段，攒齐再回"）。
+ * 做法：群里每来一条 @ 消息先攒着，N 秒内没有新消息就把这段合成一条再走对话链路；
+ *   用**最后一条**的 msg_id 回复（被动回复窗口按它算），图片/文件一并带上。
+ * 不聚合：① 命令（/开头）要立刻执行 ② 审批快答（允许/拒绝）要立刻生效 ③ 私聊（延迟=慢，体验更差）。
+ */
+const GROUP_BATCH_WAIT_MS = 4500
+/** 一段里最多攒几条（防刷屏时越攒越多、回复无限延后） */
+const GROUP_BATCH_MAX = 12
+
+interface GroupBatch {
+  timer: NodeJS.Timeout | null
+  items: Array<{ text: string; senderName?: string; messageId: string; extra: any; at: number }>
+}
+const groupBatches = new Map<string, GroupBatch>()
+
+function groupBatchKey(channel: string, botId: string, peerId: string): string {
+  return `${channel}:${botId}:${peerId}`
+}
+
+/** 审批快答的判定（这一段必须和下面审批分支用同一套词，否则会被误攒进批里） */
+function isApprovalAnswer(text: string, channelKey: string): boolean {
+  if (!imPendingApprovals.has(channelKey)) return false
+  const t = String(text || '').trim()
+  return /^(允许|同意|批准|可以|好|ok|yes|y|1|拒绝|不同意|不行|不可以|no|n|2|都允许|一直允许|全部允许|当前会话允许|不再询问|always|3)$/i.test(t)
+}
+
+function enqueueGroupBatch(channel: string, botId: string, peerId: string, text: string, extra: any): void {
+  const k = groupBatchKey(channel, botId, peerId)
+  let b = groupBatches.get(k)
+  if (!b) { b = { timer: null, items: [] }; groupBatches.set(k, b) }
+  b.items.push({ text: String(text || ''), senderName: extra?.senderName, messageId: String(extra?.messageId || ''), extra, at: Date.now() })
+  if (b.timer) clearTimeout(b.timer)
+  // 攒到上限就立刻回，别让它一直等
+  if (b.items.length >= GROUP_BATCH_MAX) {
+    void flushGroupBatch(k)
+    return
+  }
+  b.timer = setTimeout(() => { void flushGroupBatch(k) }, GROUP_BATCH_WAIT_MS)
+}
+
+async function flushGroupBatch(k: string): Promise<void> {
+  const b = groupBatches.get(k)
+  if (!b) return
+  groupBatches.delete(k)
+  if (b.timer) clearTimeout(b.timer)
+  const items = b.items
+  if (!items.length) return
+  const [channel, botId, peerId] = k.split(':')
+  const last = items[items.length - 1]
+  let mergedText: string
+  if (items.length === 1) {
+    mergedText = items[0].text
+  } else {
+    // 多条就带发言人（否则"谁说的"全糊在一起；单条不加前缀，交给下面的上下文块去说）
+    mergedText = items.map((i) => `${i.senderName || '有人'}：${i.text}`).join('\n')
+  }
+  const images = items.flatMap((i) => (Array.isArray(i.extra?.images) ? i.extra.images : []))
+  const files = items.flatMap((i) => (Array.isArray(i.extra?.files) ? i.extra.files : []))
+  console.log(`[merge] 群聊聚合 ${items.length} 条 → 一次回复（${channel}/${String(botId).slice(0, 8)}，${String(peerId).slice(0, 8)}）`)
+  await handleChannelIncoming(channel as any, botId, peerId, mergedText, {
+    ...last.extra,
+    messageId: last.messageId,
+    images: images.length ? images : undefined,
+    files: files.length ? files : undefined,
+    mergedBatch: true,
+  })
+}
+
+/**
  * 处理一条入站 IM 消息 —— 命令直接回、普通消息走 AI。
  * 由各通道适配器调用（QQ / 微信均已接入）。
  */
@@ -22633,6 +23343,8 @@ async function handleChannelIncoming(
     files?: Array<{ path: string; name: string; mime: string; bytes: number }>
     /** 内部：合并窗口重入标记（避免纯图消息再次被挂起 → 死循环） */
     skipImageHold?: boolean
+    /** ★1209 内部：这条是「群聊聚合后重入」的，别再攒一次（否则死循环） */
+    mergedBatch?: boolean
   },
 ): Promise<void> {
   const target = { channel, botId, peerId, messageId: extra.messageId, kind: extra.kind, contextToken: extra.contextToken, senderId: extra.senderId, senderName: extra.senderName }
@@ -22641,6 +23353,22 @@ async function handleChannelIncoming(
     rememberLastMessageId(channel, botId, peerId, extra.messageId, extra.kind)
     // 归属/权限按本次入站校正（命令类消息也会走到 —— 它们不经 resolveChannelSession）
     healSessionByMapping(channel, botId, peerId, extra.kind)
+    /**
+     * ★1209（老板："自动认领还是不太行"）——**不再自动认主**。
+     * 改成"用码确认"（跟 /pc 接管码同一套）：码只在 PC 端接入页显示，
+     * 谁在私聊里发 `/主人 <6位码>` 谁就是主人。别人不知道码，抢不走。
+     */
+
+    /* ★1209 群聊消息聚合：先在门口攒一段，攒齐了再走下面整条链路（命令与审批快答不攒） */
+    if (extra.kind === 'group' && !extra.mergedBatch) {
+      const t = String(text || '').trim()
+      const key0 = makeChannelKey(channel, botId, peerId)
+      const mustHurry = t.startsWith('/') || isApprovalAnswer(t, key0)
+      if (!mustHurry) {
+        enqueueGroupBatch(channel, botId, peerId, text, extra)
+        return
+      }
+    }
     /**
      * ⓪ 审批快捷回复（0912 二批）：该会话有待审批时，「允许」/「拒绝」直接批准。
      *
@@ -22710,6 +23438,200 @@ async function handleChannelIncoming(
       const key = makeChannelKey(channel, botId, peerId)
       const link = getLink(key)
       switch (spec.name) {
+        /* ★1209 群管理：入群申请（只有 QQ 群聊有意义；机器人必须是群管理员，否则平台会明确报错） */
+        case '入群申请': {
+          if (channel !== 'qq' || (target.kind || 'c2c') !== 'group') {
+            await deliverToChannel(target, '这个命令要在 QQ 群里用（而且机器人得是群管理员）。')
+            return
+          }
+          try {
+            const r = await listGroupJoinRequests(botId, peerId, '', 20)
+            if (!r.list.length) {
+              await deliverToChannel(target, '没有待审批的入群申请。')
+              return
+            }
+            joinReqCache.set(makeChannelKey(channel, botId, peerId), { at: Date.now(), list: r.list })
+            const lines = [`待审入群申请 ${r.list.length} 条：`, '']
+            r.list.forEach((it, i) => {
+              const src = it.applySource === 'invited' ? '被邀请' : '主动申请'
+              lines.push(`${i + 1}. ${it.username || it.memberOpenid.slice(0, 8)}（${src}）${it.bot ? ' [机器人]' : ''}`)
+              if (it.verifyMessage) lines.push(`   验证消息：${it.verifyMessage}`)
+              if (it.riskTips) lines.push(`   ⚠️ ${it.riskTips}`)
+            })
+            lines.push('', '通过：/通过 <序号>　拒绝：/拒绝 <序号> [理由]')
+            await deliverToChannel(target, lines.join('\n'))
+          } catch (e: any) {
+            await deliverToChannel(target, `拉取入群申请失败：${String(e?.message || e).slice(0, 200)}\n（最常见原因：机器人还不是群管理员）`)
+          }
+          return
+        }
+        /* ★1209 撤回：撤自己最近发的一条（只能撤自己发的） */
+        case '撤回': {
+          if (channel !== 'qq') {
+            await deliverToChannel(target, '撤回只在 QQ 通道可用。')
+            return
+          }
+          const kind = (target.kind || 'c2c') as 'c2c' | 'group' | 'channel'
+          const list = recentSentMessages(botId, kind, peerId, 5)
+          if (!list.length) {
+            await deliverToChannel(target, '最近 24 小时没有我发出的消息可撤（或者已经撤过了）。')
+            return
+          }
+          const arg = String(parsed.args || '').trim()
+          const n = arg ? Math.max(1, parseInt(arg, 10) || 1) : 1
+          const hit = list[n - 1]
+          if (!hit) {
+            await deliverToChannel(target, `我最近只发了 ${list.length} 条，没有第 ${n} 条。`)
+            return
+          }
+          try {
+            await recallQqMessage(botId, kind, peerId, hit.id)
+            await deliverToChannel(target, `✅ 已撤回第 ${n} 条：${hit.preview || '（无预览）'}`)
+          } catch (e: any) {
+            await deliverToChannel(target, `撤回失败：${String(e?.message || e).slice(0, 200)}`)
+          }
+          return
+        }
+        /* ★1209 主人：用**码确认**（跟 /pc 接管码同一套 —— 码只在 PC 端接入页显示）。
+           为什么不用"第一个私聊的人自动认领"：老板实测发现不可靠，而且别人先私聊就能抢走。 */
+        case '主人': {
+          if ((target.kind || 'c2c') !== 'c2c') {
+            await deliverToChannel(target, '私聊我发这条（群里认主没意义）。')
+            return
+          }
+          const _code = String(parsed.args || '').trim()
+          if (!/^\d{6}$/.test(_code)) {
+            await deliverToChannel(target, '用法：`/主人 <6 位码>`\n\n码在 PC 端接入页这台机器人的「主人」那行显示。')
+            return
+          }
+          let _real = ''
+          try { _real = String(getPairCode(botId) || '') } catch { _real = '' }
+          if (!_real) {
+            await deliverToChannel(target, '取不到这台机器人的码，请到 PC 端接入页确认机器人状态。')
+            return
+          }
+          if (_code !== _real) {
+            await deliverToChannel(target, '码不对。请到 PC 端接入页「主人」那行核对（每台机器人一个码）。')
+            return
+          }
+          try {
+            updateBot(channel, botId, { ownerPeer: String(peerId) } as any)
+            await deliverToChannel(target, '好，认下你了。\n\n以后这台机器人认你：你说的事优先做；群里其他人我按朋友对待。')
+            console.log(`[owner] ${channel}/${String(botId).slice(0, 12)} 归属者设为 ${String(peerId).slice(0, 8)}（码验证通过）`)
+          } catch (e: any) {
+            await deliverToChannel(target, `设置失败：${String(e?.message || e).slice(0, 200)}`)
+          }
+          return
+        }
+        /* ★1209 入群自动审批：白名单号码自动放行（列表 / 开 / 跑） */
+        case '自动审批': {
+          if (channel !== 'qq' || (target.kind || 'c2c') !== 'group') {
+            await deliverToChannel(target, '这个命令要在 QQ 群里用（而且机器人得是群管理员）。')
+            return
+          }
+          const sub = String(parsed.args || '').trim()
+          try {
+            if (sub === '开') {
+              const r = await createJoinApprovalStrategy(botId, [peerId], `本群自动审批（${new Date().toISOString().slice(0, 10)}）`)
+              await deliverToChannel(target, `✅ 已为这个群建好自动审批策略\n策略 ID：${r.strategyId}\n过期：${r.expireAt}\n\n下一步：/放行 <QQ号...> 加白名单，再 /自动审批 跑 立刻扫一遍。`)
+              return
+            }
+            const all = await listJoinApprovalStrategies(botId, '', 50)
+            const mine = all.list.filter((s) => s.groupOpenids.includes(peerId))
+            if (sub === '跑') {
+              if (!mine.length) {
+                await deliverToChannel(target, '这个群还没有自动审批策略，先发 /自动审批 开。')
+                return
+              }
+              const s = mine[0]
+              await executeJoinApprovalStrategy(botId, s.strategyId)
+              await deliverToChannel(target, `已发起全量扫描（策略 ${s.strategyId}），大约 10 分钟出结果。白名单当前 ${s.whitelistUserCount} 个号码。`)
+              return
+            }
+            if (!all.list.length) {
+              await deliverToChannel(target, '还没有任何自动审批策略。发 /自动审批 开 给这个群建一个。')
+              return
+            }
+            const lines = [`自动审批策略 ${all.list.length} 个（本群相关 ${mine.length} 个）：`, '']
+            all.list.slice(0, 10).forEach((s, i) => {
+              const tag = s.groupOpenids.includes(peerId) ? '【本群】' : ''
+              lines.push(`${i + 1}. ${s.strategyId} ${tag} ${s.isEnable === 'on' ? '启用' : '关闭'} · 白名单 ${s.whitelistUserCount} 人 · 关联 ${s.groupOpenids.length + s.groupIds.length} 群`)
+            })
+            lines.push('', '给本群建：/自动审批 开　加白名单：/放行 <QQ号>　立刻扫描：/自动审批 跑')
+            await deliverToChannel(target, lines.join('\n'))
+          } catch (e: any) {
+            await deliverToChannel(target, `自动审批操作失败：${String(e?.message || e).slice(0, 200)}`)
+          }
+          return
+        }
+        /* ★1209 白名单：把 QQ 号加进本群的自动审批策略 */
+        case '放行': {
+          if (channel !== 'qq' || (target.kind || 'c2c') !== 'group') {
+            await deliverToChannel(target, '这个命令要在 QQ 群里用（而且机器人得是群管理员）。')
+            return
+          }
+          const nums = String(parsed.args || '').split(/[\s,，]+/).map((s) => s.trim()).filter(Boolean)
+          if (!nums.length) {
+            await deliverToChannel(target, '用法：/放行 <QQ号> [QQ号...]')
+            return
+          }
+          try {
+            const all = await listJoinApprovalStrategies(botId, '', 50)
+            const mine = all.list.filter((s) => s.groupOpenids.includes(peerId))
+            if (!mine.length) {
+              await deliverToChannel(target, '这个群还没有自动审批策略，先发 /自动审批 开。')
+              return
+            }
+            const r = await changeStrategyWhitelist(botId, mine[0].strategyId, 'add', nums)
+            await deliverToChannel(target, `✅ 已加进白名单 ${nums.length} 个号码，现在共 ${r.whitelistUserCount} 个。\n发 /自动审批 跑 可以立刻扫一遍已提交的申请。`)
+          } catch (e: any) {
+            await deliverToChannel(target, `加白名单失败：${String(e?.message || e).slice(0, 200)}`)
+          }
+          return
+        }
+        case '通过':
+        case '拒绝': {
+          if (channel !== 'qq' || (target.kind || 'c2c') !== 'group') {
+            await deliverToChannel(target, '这个命令要在 QQ 群里用（而且机器人得是群管理员）。')
+            return
+          }
+          const arg = String(parsed.args || '').trim()
+          const m = /^(\d+)\s*(.*)$/.exec(arg)
+          if (!m) {
+            await deliverToChannel(target, `用法：/${spec.name} <序号>${spec.name === '拒绝' ? ' [理由]' : ''}\n序号见 /入群申请`)
+            return
+          }
+          const idx = parseInt(m[1], 10) - 1
+          const reason = String(m[2] || '').trim()
+          const k = makeChannelKey(channel, botId, peerId)
+          const cached = joinReqCache.get(k)
+          if (!cached || !cached.list.length) {
+            await deliverToChannel(target, '先发 /入群申请 拉一次列表，再按序号审批。')
+            return
+          }
+          if (Date.now() - cached.at > JOIN_REQ_TTL_MS) {
+            await deliverToChannel(target, '那份列表已经过期（超过 5 分钟），重新发 /入群申请 再操作。')
+            return
+          }
+          const it = cached.list[idx]
+          if (!it || !it.joinRequestId) {
+            await deliverToChannel(target, `没有第 ${idx + 1} 条可审（当前共 ${cached.list.length} 条，已处理的不重复）。`)
+            return
+          }
+          try {
+            await approveGroupJoinRequest(
+              botId, peerId, it.memberOpenid, it.joinRequestId,
+              spec.name === '通过' ? 'approve' : 'decline',
+              spec.name === '拒绝' && reason ? { rejectReason: reason } : {},
+            )
+            // 标记成已处理（保留位置，序号不会错位）
+            cached.list[idx] = { ...it, joinRequestId: '' }
+            await deliverToChannel(target, `${spec.name === '通过' ? '✅ 已通过' : '❌ 已拒绝'}：${it.username || it.memberOpenid.slice(0, 8)}`)
+          } catch (e: any) {
+            await deliverToChannel(target, `审批失败：${String(e?.message || e).slice(0, 200)}`)
+          }
+          return
+        }
         case 'help':
           /**
            * ★1016e：帮助**精简成"菜单"** —— 原来把整张命令表（11 行）+ 提示 + 按钮一起发，
@@ -22780,6 +23702,49 @@ async function handleChannelIncoming(
         }
         case 'new': {
           const title = parsed.args || `${channel === 'qq' ? 'QQ' : '微信'}对话 ${new Date().toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}`
+          /**
+           * ★1209（老板批准）：**接管着 PC 会话时，/new 在当前项目下开一条新的 PC 会话并接管**。
+           * 原来一律走通道会话 ⇒ 新开的那条回到机器人自己的空工作区、接管也断了（手机上说"开个新对话"
+           * 结果跑回机器人那边，很别扭）。
+           * 判据与会话注入同口径：映射指向的会话 origin 对不上通道 = 正接管着 PC 会话。
+           */
+          const linkNow = getLink(key)
+          const curSess: any = linkNow?.sessionId ? sessions.get(String(linkNow.sessionId)) : null
+          /**
+           * ★1209（老板实测"/new 开出来还是 QQ 会话"）：判据必须与注入那边**同一个本质** ——
+           * 看工作区在不在 channel-workspaces 下。用 origin 判会失灵（接管过来的 PC 会话 origin 仍是 "qq"）。
+           */
+          const curWd = String(curSess?.workDir || '').replace(/\\/g, '/')
+          const isPcTakeover = isPcOwnedSession(curSess)
+          if (isPcTakeover) {
+            const curWorkDir = String(curSess.workDir || '').trim()
+            /**
+             * ★1209：接管状态下开新会话，**必须继承那个会话的工作区** —— 否则新会话 workDir 为空，
+             * 归属判据（isPcOwnedSession）会判成"通道会话"，下一条入站消息就把它写进 QQ 列表。
+             * 拿不到工作区就如实拒绝，不建一条注定被误判的会话。
+             */
+            if (!curWorkDir) {
+              await deliverToChannel(target, '⚠️ 当前接管的会话没有工作区，没法在它下面新开。请先在 PC 端给那个对话设置工作区，或者直接发消息继续用当前这条。')
+              return
+            }
+            const ns = createSession(
+              title,
+              curWorkDir,
+              curSess.presetId || undefined,
+              undefined, undefined,
+              undefined,                      // origin 留空 = 它是 PC 会话，不是通道会话
+              (curSess as any).projectId || undefined,
+            )
+            // 继承当前这条的模型/强度/权限 —— 新会话不该突然换模型
+            if ((curSess as any).model) ns.model = (curSess as any).model
+            if ((curSess as any).modelProviderId) ns.modelProviderId = (curSess as any).modelProviderId
+            if ((curSess as any).effort) ns.effort = (curSess as any).effort
+            if ((curSess as any).permissionMode) ns.permissionMode = (curSess as any).permissionMode
+            switchLinkTo(key, ns.id, channel, botId, peerId, extra.kind)
+            schedulePersist(ns.id)
+            await deliverToChannel(target, `✅ 已在当前项目下新开并接管「${title}」。直接发消息即可开始。\n（/home 可退回机器人自己的对话）`)
+            return
+          }
           // ⚠️ forceNew：必须强制新建。早期这里没传，resolveChannelSession 发现已有映射就复用旧会话
           // → 命令回「已新开对话」但实际没新建（实测「/new 没反应」）
           const sid = resolveChannelSession(channel, botId, peerId, title, { forceNew: true })
@@ -23004,11 +23969,12 @@ async function handleChannelIncoming(
       }
     }
 
-    // 首次对话回执（QQ 私聊 60 分钟窗口 / 每条最多 5 次回复，长任务必须「先回执后汇报」）
-    if (session.messages.length === 0) {
-      void deliverToChannel(target, '✅ 收到，正在处理…')
-        .catch((e) => swallowed('IM 首次回执未发出（对方可能以为没收到）', e))
-    }
+    /**
+     * ★1209（老板实测问"这个 ✅ 收到，正在处理 是啥"）：**去掉这条首次对话回执**。
+     * 它原本是给"长任务先回执后汇报"准备的（QQ 每条消息只能回 5 次、60 分钟窗口），
+     * 但现在 AI 通常十几秒就回，这条就变成了噪音 —— 用户先看到一句"收到正在处理"、
+     * 再看到结果，像是两条不相干的消息。真慢的时候用户也会等，不会因为少这一句以为没收到。
+     */
 
     /**
      * 二十一批：图片附件（dataUrl 喂给多模态模型）+ 消息正文占位。
@@ -23073,7 +24039,8 @@ async function handleChannelIncoming(
         role: extra.senderRole,
       })
       senderInfo = { label: m.label, id: m.id === 'unknown' ? undefined : m.id, role: m.role }
-      roster = listMembers(channel, peerId, 6).map(x => ({
+      /** ★1209：条数跟机器人配置走（原来写死 6 —— 50 人的群只认得最近说话的 6 个） */
+      roster = listMembers(channel, peerId, rosterLimitFor(channel, botId)).map(x => ({
         label: x.label,
         id: x.id === 'unknown' ? undefined : x.id,
         role: x.role,
@@ -23086,8 +24053,24 @@ async function handleChannelIncoming(
     } else {
       senderInfo = { label: extra.senderName || extra.displayName || '对方', id: extra.senderId, role: extra.senderRole }
     }
-    const imPrefix = buildImContext({
+    /* ★1209：记下本轮收到的图（「存表情」标记取的就是这个对端最近一张） */
+    if (inboundImages.length) {
+      rememberInboundImages(channel, botId, peerId, inboundImages.map((i) => ({ path: i.path, mime: i.mime })))
+    }
+    /**
+     * ★1209（老板实测：接管了还塞提示词）——判据走唯一那份 `isPcOwnedSession`（按工作区判）。
+     */
+    const sidSession: any = sessions.get(sid)
+    const isPcTakeover = isPcOwnedSession(sidSession)
+    /**
+     * ★1209（老板实测）：接管 PC 会话时**一个字都不注入**。
+     * 上一版给了一句「【来自 QQ 手机端】…」，结果它作为 modelContext 被显示在 PC 对话里 ——
+     * 对每轮来说都是噪音。PC 会话本来就有自己的 system prompt，不需要任何来源说明。
+     */
+    const imPrefix = isPcTakeover ? '' : buildImContext({
       channel,
+      botId,
+      peerId,
       kind: extra.kind,
       botName: channel === 'qq'
         ? (qqBotStatus()[botId]?.nickname || '')
@@ -23132,6 +24115,9 @@ async function handleChannelIncoming(
 
     /* ★1020：把通道消息的 id 交给落盘逻辑（`message_start(user)` 会 take 它作为持久 id） */
     pushPendingUserRpcId(sid, chRpcId)
+    /* ★1209：记下本轮用户原话（心情判定要用；只记内存，判定时取走即删）
+       —— 接管 PC 会话时不记（那个会话不该有 IM 心情） */
+    if (!isPcTakeover) rememberMoodUserText(sid, textOut)
     await runPromptCore(sid, {
       message: textOut,
       modelContext: imPrefix,
@@ -23415,7 +24401,7 @@ function handleAgentEvent(sessionId: string, event: AgentEvent, agent?: Agent, p
             broadcastHost({ type: 'host/session-status', sessionId, running: false })
             const _loopRt = shiftReplyTarget(sessionId)
             void _loopRt  // 撞墙轮无收尾正文可回推，仅按 FIFO 消费目标防错位
-            consumeTurnShots(sessionId)
+            // ★1209：截图清单机制已删（改为从正文取），这里不再需要消费
             try {
               const _loopTurn: any = turnAccumulators.get(sessionId)
               if (_loopTurn) {
@@ -23432,12 +24418,14 @@ function handleAgentEvent(sessionId: string, event: AgentEvent, agent?: Agent, p
                 const _loopMsgs = buildTurnMessages(_loopTurn, undefined, Number((_loopTurn as any).__flushedSeqLen) || 0)
                 if (_loopHas) {
                   for (const _lm of _loopMsgs) session.messages.push(_lm)
+                  touchUnread(sessionId, session)   /* ★1209：落库即算未读 */
                   /* ★1026h：同收尾口径 —— 落盘用合并形态，**广播走唯一投影器**（块身份与流式帧同源）。 */
                   pushTurnSnapshot(sessionId, _loopTurn, true)
                 } else {
                   /* ★1005 同类修（原来标 `any` 所以 TS 不报，形状其实和 10508 一样错）：content 应是块数组。 */
       const _loopMsg2: any = { id: _loopTurn.id, role: 'assistant', content: [{ type: 'text', text: '（撞墙收尾：本轮中断且无输出，占位保留不删除）' }], timestamp: Date.now(), expectFinal: true }
                   session.messages.push(_loopMsg2)
+                  touchUnread(sessionId, session)   /* ★1209：落库即算未读 */
                   broadcastMux(sessionId, { type: 'session/event', sessionId, event: { type: 'message_updated', message: stampTurnMeta(sessionId, _loopMsg2) } })
                 }
               }
@@ -24114,10 +25102,9 @@ function handleAgentEvent(sessionId: string, event: AgentEvent, agent?: Agent, p
         // FIFO 消费：本轮对应的入站消息目标（队列化后每条消息各占一位，不会再错位）
         const rt = shiftReplyTarget(sessionId)
         /**
-         * 二十一批：本轮截图清单**无条件消费**（即使没有回推目标也要清空）——
-         * 否则会跨轮泄漏，下一轮把上一轮的图重复发出去。
+         * 二十一批：本轮截图清单（★1209 改为**从正文取**，见 extractLocalImagesFromText）——
+         * ⚠️ 必须在 `bodyText` / `wdForMedia` 定义**之后**再取，所以下面才算。
          */
-        const shotPaths = consumeTurnShots(sessionId)
         if (rt) {
           const finalText = extractFinalAssistantText(sessionId, (event as any)?.messages)
           const aborted = [...((event as any)?.messages || [])].reverse()
@@ -24164,18 +25151,37 @@ function handleAgentEvent(sessionId: string, event: AgentEvent, agent?: Agent, p
             return out
           })
           /**
-           * 二十一批：**本轮截图自动补发**——AI 用 wb_send_screenshot 截的图只进了 PC 对话流，
+           * 二十一批：**本轮截图自动补发**——以前 AI 用 wb_send_screenshot 截的图只进了 PC 对话流，
+ * （★1208：该工具已拆；现在 AI 在正文 `![]()` 引用图时，由 onImageUsed 记这笔账）
            * 手机端（QQ/微信）收不到。这里把当轮截图清单并进媒体列表：
            * 与 MEDIA: 已发过的同路径去重，顺序放在 MEDIA: 之后。
            */
           const alreadySent = new Set(media.map(m => (m.path ? path.resolve(m.path) : '')).filter(Boolean))
+          /* ★1209：本轮要补发的图 = **正文里 `![](本地路径)` 引用的那些**（与 PC 同一份来源）。
+             取在这里是因为它要用到上面才定义好的 `bodyText` / `wdForMedia`。 */
+          const shotPaths = extractLocalImagesFromText(String(bodyText || ''), wdForMedia)
           const shotMedia = shotPaths
             .filter(p => !alreadySent.has(path.resolve(p)) && fs.existsSync(p))
             .map(p => ({ path: p, name: path.basename(p) }))
           if (shotMedia.length) console.log(`[channel] 本轮截图 ${shotMedia.length} 张 → 自动补发到 ${rt.channel}:${String(rt.peerId).slice(0, 8)}`)
           const mediaAll = [...media, ...shotMedia]
           // 0912 十九批：任务线回复带 `⏰任务名` 前缀（需求能一眼区分是哪条线在说话）
-          const prefixedBody = rt.prefix && bodyText ? `${rt.prefix}\n${bodyText}` : bodyText
+          const prefixedBodyRaw = rt.prefix && bodyText ? `${rt.prefix}\n${bodyText}` : bodyText
+          /**
+           * ★1209（恢复流式前必须修的）：**记忆标记要在发送前统一剥掉**。
+           * 流式路径不经过 `deliverToChannel`，不剥就会把 `[[记住:…]]` 原样露给对方（之前实测过）。
+           * 这里剥掉并执行写入动作，两条路径都拿到干净文本（`deliverToChannel` 再处理一次也是幂等的）。
+           */
+          const _memOps = takeRememberMarkers(prefixedBodyRaw)
+          for (const _it of _memOps.items) {
+            try { addCompanionFact(rt.channel, rt.botId, String(rt.peerId), _it, 'agent') } catch { /* 写入失败不影响发送 */ }
+          }
+          const prefixedBody = _memOps.text
+          /**
+           * 流式只用于「纯文本单聊」。**带表情标记或有媒体附件时不走流式** ——
+           * 那些要靠 `deliverToChannel` 发出去，流式路径不发媒体（会丢图）。
+           */
+          const _streamEligible = !/\[\[\s*(表情|存表情)\s*[:：]/.test(prefixedBody) && mediaAll.length === 0
           // 任务线回复单独记一行日志（排查「前缀没带上 / 回错了通道」时一眼可见）
           if (rt.prefix) console.log(`[channel] 任务线回复（前缀「${rt.prefix}」）→ ${rt.channel}:${String(rt.peerId).slice(0, 8)}`)
           void (async () => {
@@ -24184,15 +25190,53 @@ function handleAgentEvent(sessionId: string, event: AgentEvent, agent?: Agent, p
                  正文（否则用户会收到两遍）。收流失败 / 没走流式 → streamed=false，照原路发（降级）。 */
               const _st = qqStreams.get(sessionId)
               const _done = qqStreamDone.get(sessionId)
+              /**
+               * ★1209（实测"同一条回复发了两条、第一条不完整"）：只有开流时登记的 msgId 与
+               * agent_end 取到的目标**完全一致**才会收流；不一致就静默跳过、直接发完整正文 ⇒ 两条。
+               * 这行日志把两个 id 摆出来，下次开流式时能直接看出是不是这里对不上。
+               */
+              if (_st) {
+                console.log(`[qq-stream] 收尾比对 streamMsg=${String(_st.rt.messageId).slice(-8)} rt=${String(rt.messageId).slice(-8)} 一致=${_st.rt.messageId === rt.messageId} eligible=${_streamEligible}`)
+              }
               let streamed = false
-              if (_st && _st.rt.messageId === rt.messageId) {
+              /**
+               * ★1209（"同一条回答发两条、第一条不完整"的根因）：
+               * 原来这里要求 `_st.rt.messageId === rt.messageId` 才收流 —— 实测两个 id 会对不上
+               * （FIFO 队列里目标会换位），于是**跳过收流、再发一条完整正文** ⇒ 两条。
+               * 流式状态本来就是**按会话**存的（一轮一个 `qqStreams.get(sessionId)`），
+               * msgId 这层二次校验既多余又会漏收 ⇒ 去掉它，本轮有流就收。
+               */
+              if (_st && _streamEligible) {
                 streamed = await qqStreamFinish(sessionId, prefixedBody)
+              } else if (_st && !_streamEligible) {
+                /* ★1209：本轮带表情/媒体 → 不走流式（流式不发媒体），丢弃流并走一次性正文 */
+                qqStreamDrop(_st)
+                console.log(`[qq-stream] 本轮有媒体/表情 ⇒ 不走流式（session=${sessionId.slice(0, 8)}）`)
               } else if (_done && _done.messageId === rt.messageId && Date.now() - _done.at < 60_000) {
                 // 已由宽限/超时路径收过流 → 不再发一次性正文，否则用户看到两遍
                 streamed = true
                 console.warn(`[qq-stream] 本轮已由流式收尾（宽限路径），跳过一次性正文以免重复 session=${sessionId.slice(0, 8)}`)
               }
               if (prefixedBody && !streamed) await deliverToChannel(rt, prefixedBody)
+              /**
+               * ★1209（老板实测：手机发的第一条消息，PC 端打开是空态、刷新才对）
+               * PC 前端靠 `msgCount` 判断"这条会话有没有内容"，而手机端发的消息**不走 PC 的窗口事件流**
+               * ⇒ 那条会话的 msgCount 停在 0 ⇒ 前端永远显示"今天聊点什么"。
+               * 每一轮回推后广播一次真实条数，前端收到就更新并加载历史（`applyMsgCount`）。
+               */
+              try {
+                const _sess: any = sessions.get(sessionId)
+                if (_sess) {
+                  broadcastHost({
+                    type: 'host/session-renamed',
+                    sessionId,
+                    title: String(_sess.title || ''),
+                    msgCount: Array.isArray((_sess as any).messages) ? (_sess as any).messages.length : 0,
+                  } as any)
+                }
+              } catch { /* 广播失败不影响回推 */ }
+              /* ★1209 心情判定（不阻塞回推；只在 IM 通道，PC 本体对话不走这里） */
+              kickMoodJudge({ sessionId, channel: rt.channel, botId: rt.botId, replyText: bodyText })
               for (const m of mediaAll) {
                 try {
                   await deliverMediaToChannel(rt, m)
@@ -24551,6 +25595,7 @@ function handleAgentEvent(sessionId: string, event: AgentEvent, agent?: Agent, p
           const _fromSeq = Number((turn as any).__flushedSeqLen) || 0
           const _turnMsgs = buildTurnMessages(turn, timingFrame, _fromSeq)
           for (const _m of _turnMsgs) session.messages.push(_m)
+          touchUnread(sessionId, session)   /* ★1209：落库即算未读，不等收尾 */
           /* ★1032（P41）：**统计也写到 pi 消息上**（同一个 id）。
              两套形状（DSH 消息 / pi 上下文）都带一份 ⇒ 无论读路径用哪一份，统计都在；
              不带的话"重启前丢、重启后有"（实测 T0 前一轮就是无统计）—— 那是两个来源不一致。 */
@@ -24604,6 +25649,7 @@ function handleAgentEvent(sessionId: string, event: AgentEvent, agent?: Agent, p
              这条走"abort/异常且无输出"的边路径。改成标准的单文本块。 */
           const dshMsg2: DSHMessage = { id: turn.id, role: 'assistant', content: [{ type: 'text', text: '（本轮 abort/异常且无输出：占位保留不删除）' }], timestamp: Date.now(), expectFinal: true }
           session.messages.push(dshMsg2)
+          touchUnread(sessionId, session)   /* ★1209：落库即算未读 */
           broadcastMux(sessionId, { type: 'session/event', sessionId, event: { type: 'message_updated', message: stampTurnMeta(sessionId, dshMsg2) } })
           /* ★1028f：空 turn（abort/异常且无输出）同样要清过程态并推一帧，否则界面会留着"正在重试"块。
              投影本身不依赖累加器（只用它补"还没落盘的尾巴"）⇒ 最小载体即可（与 1030s-fix 同一手法）。 */
@@ -24621,18 +25667,7 @@ function handleAgentEvent(sessionId: string, event: AgentEvent, agent?: Agent, p
            （同口径见本段开头 `_stillRuns`：会话状态那时也保持 running，两处必须一致。） */
         if (runningSubAgentCount(sessionId) === 0) turnAccumulators.delete(sessionId)
       }
-      /* ★0927（①b）：**未读主动推送** —— 必须放在"本轮 assistant 消息已 push 进 session.messages"**之后**！
-         （第一版放在上面，数的时候消息还没落库 ⇒ unreadCountOf=0 ⇒ 静默不推，隔离实测 0 帧抓到。）
-         走跨会话通道（broadcastGlobal），任何窗口都收得到 —— 不再只靠 agent_end 事件帧在本地 +1
-         （丢帧/组件没挂载/刚重连/人在别的窗口，角标都会漏）。
-         只在 >0 时推：正在看这条会话的窗口不会闪角标（它那边 markRead 会把口径归零）。 */
-      if (!abortedTurn && !_isMemberSession) {
-        try {
-          const _unread = syncUnreadSummary(session)
-          if (_unread > 0) broadcastGlobal({ type: 'session/projection', sessionId, key: 'unread', seq: Date.now(), value: { unread: _unread } })
-          else console.warn(`[unread] 本轮收尾未读=0，不推（session=${sessionId.slice(0, 8)}，lastReadAt=${session.lastReadAt}）`)
-        } catch (e) { console.warn('[unread] 推送失败:', String((e as any)?.message || e)) }
-      }
+      /* ★1209：未读**不在这里推** —— 它随消息落库即时推（`touchUnread`），收尾只做收尾的事。 */
       // agent_end 快照（原有：完整落盘 + 团队 subRuns 注入）
       try {
         const agent = agentForSession(sessionId)
@@ -25549,6 +26584,30 @@ const server = http.createServer(async (req, res) => {
     return
   }
 
+  /* ★1209 表情库图片（data/stickers/<channel>-<botId>/<sha256>.<ext>）—— 同一套内容寻址只读路由。
+     接入页网格里的 <img src="/api/sticker-asset/<channel>/<botId>/<ref>"> 直接打这里。
+     ⚠️ 每个机器人一个目录：channel/botId 都过 stickerStore 的白名单，路径穿越不了。 */
+  if (req.method === 'GET' && url.pathname.startsWith(STICKER_ASSET_URL_PREFIX)) {
+    const rest = url.pathname.slice(STICKER_ASSET_URL_PREFIX.length).split('/')
+    const hit = rest.length >= 3
+      ? resolveStickerAsset(decodeURIComponent(rest[0]), decodeURIComponent(rest[1]), decodeURIComponent(rest.slice(2).join('/')))
+      : null
+    if (!hit) { res.writeHead(404); res.end('sticker not found'); return }
+    try {
+      const buf = await fs.promises.readFile(hit.full)
+      res.writeHead(200, {
+        'content-type': hit.mime,
+        // 内容寻址（sha256）⇒ 内容永不改变，可长缓存
+        'cache-control': 'public, max-age=31536000, immutable',
+      })
+      res.end(buf)
+    } catch {
+      res.writeHead(404)
+      res.end('sticker read failed')
+    }
+    return
+  }
+
   if (req.method === 'GET' && url.pathname.startsWith('/api/workspace-file')) {
     // 三种形式：
     //   标准：/api/workspace-file?sessionId=..&path=x
@@ -26399,31 +27458,31 @@ async function buildResidentMemory(session?: any): Promise<{ block: string; ids:
   } catch (e) { memWarn(session, '[memHit] 读钉选登记表 buildPinnedBlock（本轮当没钉，强化块为空）', e) }
   const pinIds = new Set<string>(pinMem.ids)
   /* ★1126：原「近 3 天常驻（L0）」整段已删除 —— 老板实测它捞出来的多是与当前对话无关的技术教训，
-     却长期占着常驻位。常驻位现由 memoryProfile（USER.md / MEMORY.md）承担；技术型记忆只走召回。
+     却长期占着常驻位。常驻位现由 memoryProfile（USER.md 用户画像）承担；技术型记忆只走召回。
      tier 仍保留：命中摘要/日志要用它标记档位。 */
   const tier = l0TierOf(session)
-  /* ★1126：**常驻位改放「用户画像 + 项目记忆」**（两个 md 文件，1400 / 2200 字上限），
-     不再放"近 3 天的技术教训"——老板实测那些多半与当前对话无关，却长期占着常驻位；技术型记忆改走召回。
-     画像内容少而稳 ⇒ 是完美的缓存前缀（写完一直命中，几乎不花钱），所以敢每轮注入。 */
-  const profileUser = buildProfileBlock('user')
-  const profileAgent = buildProfileBlock('agent')
+  /* ★1126：**常驻位放「用户画像」**（一个 md，≤600 字，每轮注入的硬约束）。
+     ★1208（老板拍板）：**项目记忆 MEMORY.md 整块删除** —— 它把不同项目的事实挤在同一份 2200 字里
+     （实测 DominoVow 的卡号/印厂路径占掉 47%，混进 NIS 对话的注入块）。项目知识归 NIS-notes.md，
+     项目环境与铁律归项目根 AGENT.md —— 一个"项目记忆"只能有一个载体。 */
+  const profileUser = buildProfileBlock()
   /* ★1126：关联（→ mem_xxx）**在写入时就展开成摘要存在 md 里**（见 memoryBridge 的 profile 动作），
      注入直接读文件、不查库 —— 注入每轮都跑，绝不能依赖 Python 桥可用。 */
-  const profileBlock = [profileUser.block, profileAgent.block].filter(Boolean).join('\n')
+  const profileBlock = profileUser.block
   /* ★1126：项目知识目录（按项目绑定 + policy 决定注不注；没绑就是空串、零消耗） */
   const kbCat = await buildProjectKnowledgeBlock(session)
-  /* 块序：[强化记忆] → [强化知识] → [用户画像] → [项目记忆] → [项目知识] → [记忆召回] → 用户原文 */
+  /* 块序：[强化记忆] → [强化知识] → [用户画像] → [项目知识] → [记忆召回] → 用户原文 */
   const block = [pinMem.block, pinKnow.block, profileBlock, kbCat.block].filter(Boolean).join('\n')
   const memChars = pinMem.chars + profileBlock.length + kbCat.block.length
-  const memLine = '[记忆注入] 强化 ' + pinMem.count + ' 条（' + pinMem.chars + ' 字）· 画像 ' + profileUser.entries + ' 条 · 项目记忆 ' + profileAgent.entries + ' 条（' + profileBlock.length + ' 字）'
+  const memLine = '[记忆注入] 强化 ' + pinMem.count + ' 条（' + pinMem.chars + ' 字）· 画像 ' + profileUser.entries + ' 条（' + profileBlock.length + ' 字）'
     + (kbCat.count ? ' · 项目知识 ' + kbCat.count + ' 条（' + kbCat.block.length + ' 字）' : '')
     + ' · 合计 ' + memChars + ' 字'
   /* ★x1（需求）：**无条件**打一行 —— 原来只在 pinMem/res/pinKnow 有值时打，于是"常驻为空"整轮零日志，
      只能靠猜。现在一次说清"候选几条 / 注入几条 / 为什么跳过"：
      跳过原因 = 设置关了自动召回 / 记忆图超时 / 记忆图为空 / 候选被过滤空(时间窗·mem_ 前缀·已确认·已钉住) /
                 字数预算放不下 / 60s 缓存命中且为空 / 桥异常:xxx。 */
-  logMemoryInjection(session, memLine + '｜画像 ' + profileUser.entries + ' 条 / 项目记忆 ' + profileAgent.entries + ' 条'
-    + (profileBlock ? '' : '｜两者皆空：让 AI 用 memory(target="user"/"agent") 写，或去记忆面板编辑'))
+  logMemoryInjection(session, memLine + '｜画像 ' + profileUser.entries + ' 条'
+    + (profileBlock ? '' : '｜画像为空：让 AI 用 memory(action="profile") 写，或去记忆面板编辑'))
   if (pinKnow.count) logMemoryInjection(session, '[知识注入] 强化 ' + pinKnow.count + ' 条（' + pinKnow.chars + ' 字）')
   /* ★C：结构化命中摘要（**只作投影数据**，不进 finalMessage —— 缓存前缀一字不动）。
      recall 由调用方（runPromptCore）在 L2 召回算完后补上。 */
@@ -26434,7 +27493,7 @@ async function buildResidentMemory(session?: any): Promise<{ block: string; ids:
     pinned: [] as MemHitItem[],
     resident: [] as MemHitItem[],
     recall: [] as MemHitItem[],
-    counts: { pinnedMem: pinMem.count, pinnedKnow: pinKnow.count, resident: profileUser.entries + profileAgent.entries, recallMem: 0, recallKnow: 0 },
+    counts: { pinnedMem: pinMem.count, pinnedKnow: pinKnow.count, resident: profileUser.entries, recallMem: 0, recallKnow: 0 },
     chars: { pinned: pinMem.chars + pinKnow.chars, resident: profileBlock.length, recall: 0 },
   }
   try {
@@ -26445,12 +27504,9 @@ async function buildResidentMemory(session?: any): Promise<{ block: string; ids:
       ..._pinItems.map((x) => memHitItem(x, 'memory')),
       ..._knowItems.map((x) => memHitItem(x, 'knowledge')),
     ].filter(Boolean) as MemHitItem[]
-    /* ★1126：resident 槽位现在装「画像 + 项目记忆」的条目（不再来自记忆图 L0）——
+    /* ★1126：resident 槽位装「用户画像」的条目（不再来自记忆图 L0）——
        对话流「记忆命中」里显示为「画像 N」，点开能看原文。 */
-    const _profItems: any[] = [
-      ...profileEntries('user').map(x => ({ id: x.id, type: '画像', summary: x.summary })),
-      ...profileEntries('agent').map(x => ({ id: x.id, type: '画像', summary: x.summary })),
-    ]
+    const _profItems: any[] = profileEntries().map(x => ({ id: x.id, type: '画像', summary: x.summary }))
     hit.resident = _profItems.map((x) => memHitItem(x, 'memory')).filter(Boolean) as MemHitItem[]
     /* ★1126：知识引用序号映射（[[1]] → 条目 id/标题）——前端据此把 AI 回复里的 [[n]] 渲染成可点角标 */
     ;(hit as any).citations = kbCat.citations
@@ -26458,7 +27514,7 @@ async function buildResidentMemory(session?: any): Promise<{ block: string; ids:
       + '→有效=' + hit.pinned.filter((x) => x.kind === 'memory').length
       + ' / pinKnow.items=' + _knowItems.length
       + '→有效=' + hit.pinned.filter((x) => x.kind === 'knowledge').length
-      + ') 画像 ' + profileUser.entries + ' 条 / 项目记忆 ' + profileAgent.entries + ' 条 tier=' + tier)
+      + ') 画像 ' + profileUser.entries + ' 条 tier=' + tier)
   } catch (e) {
     logMemoryInjection(session, '[memHit] ⚠ 结构化摘要构造失败（已降级为空，注入文本不受影响）：' + String((e as any)?.message || e).slice(0, 140))
   }
@@ -27448,8 +28504,6 @@ function isExternalPreset(presetId: string | undefined | null): boolean {
 function closeOutExternalDelivery(sessionId: string, rawBody: string): void {
   // FIFO 消费：本轮对应的入站消息目标（与 native 同口径）
   const rt = shiftReplyTarget(sessionId)
-  // 本轮截图清单无条件消费（即使没有回推目标也清空，防跨轮泄漏把上一轮的图重复发出去）
-  const shotPaths = consumeTurnShots(sessionId)
   if (!rt) return
   const { text: bodyTextRaw, media: mediaRaw } = extractMediaDirectives(rawBody || '')
   /* ★1014a 补齐：与通道回推主链（native 轮）**同款**的 `<think>` 清洗 —— 模型有时把思考当正文
@@ -27472,6 +28526,8 @@ function closeOutExternalDelivery(sessionId: string, rawBody: string): void {
     return out
   })
   const alreadySent = new Set(media.map(m => (m.path ? path.resolve(m.path) : '')).filter(Boolean))
+  /* ★1209：本轮要补发的图 = 正文里 `![](本地路径)`（与 PC 同一份来源）；取在这里才拿得到 bodyText */
+  const shotPaths = extractLocalImagesFromText(String(bodyText || ''), wdForMedia)
   const shotMedia = shotPaths
     .filter(p => !alreadySent.has(path.resolve(p)) && fs.existsSync(p))
     .map(p => ({ path: p, name: path.basename(p) }))
@@ -27690,12 +28746,10 @@ async function runExternalTurn(sessionId: string, prompt: string, sidebarSource:
     return { ok: false }
   } finally {
     /* ★1003 修复 4.71/4.72：外部轮关账补齐 —— 回推 FIFO/媒体/IM 投递（closeOutExternalDelivery）
-     * + 未读推送 + 标题生成，原来整段被跳过（合成 agent_end 只进 SSE，不走 handleAgentEvent 关账） */
+     * + 标题生成，原来整段被跳过（合成 agent_end 只进 SSE，不走 handleAgentEvent 关账）。
+     * ★1209：未读不再"重算后按 >0 才推" —— 统一走 touchUnread（正文刚落完，算出来就是实时值，0 也推）。 */
+    touchUnread(sessionId, session)
     try { closeOutExternalDelivery(sessionId, finalText) } catch (e) { console.error('[external] 回推关账失败:', e) }
-    try {
-      const _unread = syncUnreadSummary(session)
-      if (_unread > 0) broadcastGlobal({ type: 'session/projection', sessionId, key: 'unread', seq: Date.now(), value: { unread: _unread } })
-    } catch (e) { console.warn('[unread] 推送失败:', String((e as any)?.message || e)) }
     if (!session.titleManual && !session.titleGenerated) void generateSessionTitle(sessionId)
     /* ★p0b-B1：外部轮收尾与 agent_end 同口径 —— 走统一出口（清 mainRunning + 删计时锚点 + 按在跑数重算 status） */
     endTurnState(sessionId, session)
@@ -27870,12 +28924,10 @@ async function runExternalTurnAcp(sessionId: string, prompt: string, sidebarSour
     } catch { /* 落盘失败不再拦 */ }
     return { ok: false }
   } finally {
-    /* 关账（同 runExternalTurn）：回推 FIFO/媒体/IM 投递 + 未读推送 + 标题生成 + 状态复位 + 队列续发 */
+    /* 关账（同 runExternalTurn）：回推 FIFO/媒体/IM 投递 + 标题生成 + 状态复位 + 队列续发
+       ★1209：未读统一走 touchUnread（0 也推，别人才能看到清零）。 */
+    touchUnread(sessionId, session)
     try { closeOutExternalDelivery(sessionId, finalText) } catch (e) { console.error('[external] 回推关账失败:', e) }
-    try {
-      const _unread = syncUnreadSummary(session)
-      if (_unread > 0) broadcastGlobal({ type: 'session/projection', sessionId, key: 'unread', seq: Date.now(), value: { unread: _unread } })
-    } catch (e) { console.warn('[unread] 推送失败:', String((e as any)?.message || e)) }
     if (!session.titleManual && !session.titleGenerated) void generateSessionTitle(sessionId)
     /* ★p0b-B1：外部轮收尾与 agent_end 同口径 —— 走统一出口（清 mainRunning + 删计时锚点 + 按在跑数重算 status） */
     endTurnState(sessionId, session)
@@ -27908,30 +28960,64 @@ function unreadCountOfMsgs(msgs: any[], lastReadAt: number): number {
   }
   return n
 }
-/** ★1027c：会话侧封装（正文未驻留时由访问器补载）。列表路径一律读 `_summary`，不走这里。 */
+/** ★1027c：会话侧封装（正文未驻留时由访问器补载）。 */
 function unreadCountOf(s: any): number {
   return unreadCountOfMsgs(Array.isArray(s?.messages) ? s.messages : [], Number(s?.lastReadAt) || 0)
 }
 
-/** ★1204（老板实测"历史会话突然冒出一个未读"）：未读只能有**一个来源**。
+/** ★1209（老板实测"未读不即时、隔一阵才冒绿条"）：未读收口成 **一个算法 / 一份存量 / 一个推送点**。
  *
- *  病：未读有两处算法——`session.list` 读 `_summary.unread`（索引里的缓存），
- *  而"按需载入正文"的路径（8070）用 `unreadCountOfMsgs` 现算。
- *  `markRead` 会同步缓存（31246），但**新回复产生时的三处 agent_end 只推投影帧、没写缓存** ⇒
- *  缓存说 0、现算说 1 ⇒ 平时显示 0，某次重新载入/重建索引就"突然冒出一个未读"。
+ *  历史为什么绕（同一个病复发四次：0927 / 1119c / 1126 / 1204）：
+ *    未读本是派生量，却被算了两遍 —— `session.list` 读 `_summary.unread`（落盘缓存），
+ *    按需载入正文的路径又现算 `unreadCountOfMsgs`；推送还散在"三处 agent_end + status 帧 + session.state"。
+ *    于是"缓存说 0、现算说 1"：平时显示 0，某次重载又突然冒出一个未读；
+ *    而且推送要等整轮收尾 ⇒ 从结构上就晚一拍（abort 轮更是直接不推）。
  *
- *  口径：`session.messages` 是事实，`_summary.unread` 只是它的派生缓存。
- *  **任何"产生了新回复"或"已读推进"之后，都必须走这里把缓存刷成实时值**（幂等，变了才落盘）。
+ *  现在的结构（简单到没有第二种可能）：
+ *    · 算法：只有 `unreadCountOfMsgs`（lastReadAt 之后的 assistant 条数，倒着数到已读点就停）；
+ *    · 存量：`session.unread`（内存唯一真值；启动/落盘时由 `refreshSummaryOf` 顺带对齐，不再有第二份副本）；
+ *    · 推送：只有 `pushUnread` 一处 —— `touchUnread` 是"重算 → 存 → 推"的入口，
+ *      **消息落库或已读推进后立刻调**，不等轮次收尾；帧里带**未读自己的版本号**（见下）。
+ *  ⇒ 不等轮次收尾、不看正文是否驻留、0 值也照推（清零必须让别的窗口也能看见）。
  */
-function syncUnreadSummary(session: any): number {
-  const n = unreadCountOf(session)
+/** ★1210：**未读自己的单调版本号**（per-session）—— 不再借用 stateRev。
+ *
+ *  为什么不能借：stateRev 是"状态帧"的因果游标，前端靠它判丢帧/跳号。未读帧也去 bump 它，等于
+ *  在状态序列里插了空洞 ⇒ ①前端每轮多拉一次全量对齐；②两条通道共用一个号，**高号的旧值会把低号的新值挡掉**
+ *  （实测症状：后端明明有未读，界面不亮，刷新一下才出来）。
+ *
+ *  规则（字段级版本，同大厂"per-value version"）：
+ *    · **每次 unread 变化 = 一个新号**（bumpUnreadRev）；
+ *    · status 帧 / session.state / session.list 下发的是"当前号"（同一个值同一个号）；
+ *    · 前端按号幂等：号更小丢弃、相等/更大应用 —— 同值重复应用无害。
+ */
+const unreadRevs = new Map<string, number>()
+function currentUnreadRev(sessionId: string): number {
+  return unreadRevs.get(String(sessionId)) || 0
+}
+function bumpUnreadRev(sessionId: string): number {
+  const n = (unreadRevs.get(String(sessionId)) || 0) + 1
+  unreadRevs.set(String(sessionId), n)
+  return n
+}
+function pushUnread(sessionId: string, unread: number): void {
+  const sid = String(sessionId || '')
+  if (!sid) return
   try {
-    const sum = session && session._summary
-    if (sum && typeof sum === 'object' && Number(sum.unread) !== n) {
-      sum.unread = n
-      schedulePersist()
-    }
-  } catch { /* 缓存同步失败不影响返回值 */ }
+    broadcastGlobal({
+      type: 'session/projection', sessionId: sid, key: 'unread',
+      seq: Date.now(), rev: bumpUnreadRev(sid), value: { unread: Number(unread) || 0 },
+    })
+  } catch { /* 推送失败不影响会话本身：下一次落库 / 已读 / 对账会再对齐 */ }
+}
+function touchUnread(sessionId: string, session?: any): number {
+  const sid = String(sessionId || '')
+  const s: any = session || sessions.get(sid)
+  if (!s) return 0
+  const n = unreadCountOf(s)
+  if (Number(s.unread) === n) return n
+  s.unread = n
+  pushUnread(sid, n)
   return n
 }
 
@@ -27967,14 +29053,16 @@ function firstMessageBriefOf(msgs: any[]): string {
 
 /** ★1027c：**列表摘要**（侧栏唯一数据源）。
  *  写入点只有两处：① 启动 hydrate（正文刚 parse 出来）② 每次落盘成功后（payload 就是刚写进磁盘的内容）。
- *  这样 `_summary` 与磁盘永远是同一份状态，`session.list` 不需要为了 4 个字段去加载正文。 */
+ *  这样 `_summary` 与磁盘永远是同一份状态，`session.list` 不需要为了这几个字段去加载正文。
+ *  ★1209：未读不再存这里（它有自己的存量和推送点，见 `touchUnread`）—— 本函数只**顺带对齐**它，
+ *  因为这两处正好都拿着完整的 msgs 和 lastReadAt，重新数一遍不会比读缓存贵。 */
 function refreshSummaryOf(s: any, msgs: any[]): void {
   s._summary = {
     msgCount: msgs.length,
-    unread: unreadCountOfMsgs(msgs, Number(s.lastReadAt) || 0),
     lastMessage: lastMessageBriefOf(msgs),
     firstMessage: firstMessageBriefOf(msgs),
   }
+  s.unread = unreadCountOfMsgs(msgs, Number(s.lastReadAt) || 0)
 }
 
 /**
@@ -28285,6 +29373,101 @@ async function dispatchMethod(method: string, payload: unknown): Promise<unknown
       return { image }
     }
 
+    /* ★1209 表情库（每个机器人一个独立库，不共享）——
+       前端只管传 dataURL；落盘/去重/索引全在 stickerStore（内容寻址，同图只存一份）。
+       urlPrefix 一起回给前端：路由前缀只有后端一个来源，前端不硬编码。 */
+    /* ★1209 陪伴记忆（IM 专用，与项目记忆库完全隔离）——
+       不带 peerId = 列「这台机器人记了哪些对话对象」；带 peerId = 列那个对象的全部记忆。 */
+    case 'channel.companion.list': {
+      const channel = String(p?.channel || '')
+      const botId = String(p?.botId || '')
+      const peerId = String(p?.peerId || '')
+      if (!peerId) return { peers: listCompanionPeers(channel, botId) }
+      return { peerId, facts: listCompanionFacts(channel, botId, peerId) }
+    }
+
+    case 'channel.companion.add': {
+      const channel = String(p?.channel || '')
+      const botId = String(p?.botId || '')
+      const peerId = String(p?.peerId || '')
+      if (!peerId) throw new Error('缺少 peerId（要记到哪个群/哪个人）')
+      const r = addCompanionFact(channel, botId, peerId, String(p?.text || ''), 'user')
+      return r
+    }
+
+    case 'channel.companion.remove': {
+      const channel = String(p?.channel || '')
+      const botId = String(p?.botId || '')
+      const peerId = String(p?.peerId || '')
+      const ok = removeCompanionFact(channel, botId, peerId, String(p?.id || ''))
+      if (!ok) throw new Error(`没有 id=${p?.id} 这条记忆`)
+      return { ok: true }
+    }
+
+    /* ★1209 心情（每台机器人一份；只在 IM 通道生效，PC 本体对话不读不写） */
+    case 'channel.mood.get': {
+      const channel = String(p?.channel || '')
+      const botId = String(p?.botId || '')
+      const state = getMoodState(channel, botId)
+      return { config: getMoodConfig(channel, botId), state, label: moodLabel(state.mood) }
+    }
+
+    case 'channel.mood.set': {
+      const channel = String(p?.channel || '')
+      const botId = String(p?.botId || '')
+      const patch: any = {}
+      if (typeof p?.enabled === 'boolean') patch.enabled = p.enabled
+      if (typeof p?.baseline === 'number') patch.baseline = p.baseline
+      if (typeof p?.floor === 'number') patch.floor = p.floor
+      if (typeof p?.minConfidence === 'number') patch.minConfidence = p.minConfidence
+      if (typeof p?.inject === 'string') patch.inject = p.inject
+      const config = setMoodConfig(channel, botId, patch)
+      return { config, state: getMoodState(channel, botId), label: moodLabel(getMoodState(channel, botId).mood) }
+    }
+
+    case 'channel.mood.reset': {
+      const channel = String(p?.channel || '')
+      const botId = String(p?.botId || '')
+      const state = resetMood(channel, botId)
+      return { state, label: moodLabel(state.mood) }
+    }
+
+    case 'channel.sticker.list': {
+      const channel = String(p?.channel || '')
+      const botId = String(p?.botId || '')
+      const items = listStickers(channel, botId).map((x) => ({
+        id: x.id, ref: x.ref, mime: x.mime, bytes: x.bytes, name: x.name, desc: x.desc, from: x.from, at: x.at,
+        usedCount: x.usedCount || 0,
+      }))
+      return { items, urlPrefix: STICKER_ASSET_URL_PREFIX, channel, botId }
+    }
+
+    case 'channel.sticker.add': {
+      const channel = String(p?.channel || '')
+      const botId = String(p?.botId || '')
+      const r = addSticker(channel, botId, String(p?.dataUrl || ''), {
+        desc: String(p?.desc || ''),
+        name: String(p?.name || ''),
+        from: 'user',
+      })
+      return { item: r.item, created: r.created }
+    }
+
+    case 'channel.sticker.desc': {
+      const channel = String(p?.channel || '')
+      const botId = String(p?.botId || '')
+      const item = updateStickerDesc(channel, botId, String(p?.id || ''), String(p?.desc || ''))
+      return { item }
+    }
+
+    case 'channel.sticker.remove': {
+      const channel = String(p?.channel || '')
+      const botId = String(p?.botId || '')
+      const ok = removeSticker(channel, botId, String(p?.id || ''))
+      if (!ok) throw new Error(`表情库里没有 id=${p?.id} 的条目`)
+      return { ok: true }
+    }
+
     case 'sessions.index.audit': {
       /* ★M1 验收用：索引 vs 内存 summary 逐条对账（**不读盘**，只比内存里的两份数据）。
          差异为空才说明"索引记的和列表要的一致"；有差异就说明某条写盘路径漏了更新。 */
@@ -28300,7 +29483,7 @@ async function dispatchMethod(method: string, payload: unknown): Promise<unknown
         cmp(s.id, 'title', e.title, s.title)
         cmp(s.id, 'msgCount', e.msgCount, sum.msgCount)
         cmp(s.id, 'lastMessage', e.lastMessage, sum.lastMessage)
-        cmp(s.id, 'unread', e.unread, sum.unread)
+        cmp(s.id, 'unread', e.unread, s.unread)
       }
       return {
         sessions: sessions.size,
@@ -28472,10 +29655,11 @@ async function dispatchMethod(method: string, payload: unknown): Promise<unknown
         mainRunning: s.mainRunning === true,
         /* ★P119：全量快照也要带本轮来源 —— 否则前端跳号对齐后会把"通知轮"误判成"用户轮" */
         turnSource: String((s as any).turnSource || 'user'),
-        /* ★1126（甲）：未读数 —— 与 statusFrame 同一口径（正文在内存就现算，否则读摘要）。
+        /* ★1209：与 statusFrame 同一口径 —— 读会话存量（唯一真值）。
            前端跳号对齐 / 重连对账都走这条路，缺了它就会出现"对齐后未读又没了"。 */
-        unread: hasBody(s) ? unreadCountOf(s) : (Number((s as any)._summary?.unread) || 0),
-        /* ★1126d：成员异常告警数 —— 与 statusFrame 同一口径（同一个聚合函数）。 */
+        unread: Number((s as any)?.unread) || 0,
+        /* ★1210：未读版本号（与未读帧同一个号） */
+        unreadRev: currentUnreadRev(sid),
         memberAlert: memberAlertOf(s),
         status: String(s.status || ''),
         clones: split.clones,
@@ -28488,7 +29672,16 @@ async function dispatchMethod(method: string, payload: unknown): Promise<unknown
         queuedCount: Array.isArray(s.queuedMessages) ? s.queuedMessages.length : 0,
       }
     }
-    case 'session.list':
+    case 'session.list': {
+      /* ★1210c（老板实测"值守图标切窗口就回弹，得重新点一下"）：**值守状态由后端算好随会话下发**。
+         以前它是纯前端内存态：只有打开值守弹窗、弹窗内部 rpc 查完才回传点亮 ⇒
+         进会话永远先灰，切走再回来又丢。判据与弹窗完全一致（该会话被一条**启用的**值守任务绑定），
+         但只在后端算一次、随 session.list 出去，前端直接读 —— 后端是唯一源，前端不推断。 */
+      const watchSessionIds = new Set(
+        listTasks()
+          .filter((t: any) => t.watch === true && t.enabled !== false && t.targetSessionId)
+          .map((t: any) => String(t.targetSessionId)),
+      )
       /* ★1129（左栏纪元契约）：整份列表只可能由**一个**进程产生 ⇒ 身份在顶层给一次，
          每条会话各自带 `stateRev`（已是现状）。前端拿 logEpoch 对当前身份：不等 ⇒ 整份列表作废。 */
       return { logEpoch: LOG_EPOCH, sessions: Array.from(sessions.values())
@@ -28560,7 +29753,9 @@ async function dispatchMethod(method: string, payload: unknown): Promise<unknown
                从末尾往前数、遇到旧的立刻停（不扫全量，性能友好）。
                ⚠️ 这里**只读不写**：补种只在启动加载时做一次（见 hydrateSessionsFromDisk）。
                以前在映射里补种 + schedulePersist，导致"你不在时到的回复"一拉列表就被顶成已读。 */
-            unread: (s as any)._summary.unread,
+            unread: Number((s as any).unread) || 0,
+            /* ★1210：未读版本号（与未读帧同一个号，前端按它幂等） */
+            unreadRev: currentUnreadRev(String(s.id)),
             /* ★1122（老板要求"不在窗口时也要正确显示未读"）：**最后一次 AI 回复的时间**。
                前端拿它跟"本窗口最后已读时间"比：
                  lastReplyAt > 我的已读时间 ⇒ 真有新回复 ⇒ 显示未读
@@ -28615,9 +29810,12 @@ async function dispatchMethod(method: string, payload: unknown): Promise<unknown
             // ★ 0922z2b：迁入主列表的时间（前端列表排序用：刚挪进来的排最前）
             movedInAt: s.movedInAt || 0,            // 完整首条消息（对话界面标题用，比列表标题更长）
             /* ★1027c：同上次落盘时的摘要口径（`firstMessageBriefOf`，剥注入行 + 80 字） */
-            firstMessage: (s as any)._summary.firstMessage
+            firstMessage: (s as any)._summary.firstMessage,
+            /* ★1210c：本会话当前是否处于值守中（后端算，见 case 开头；前端图标直接读它） */
+            watchOn: watchSessionIds.has(String(s.id)),
           }
         }) }
+    }
 
     /* ★V1 运行链已完全拆除，但**这个只读 RPC 必须保留**（独立验收第 4 条给了两个选项，我们走"只读兼容"）：
        证据：源码 `backend/`、`frontend/src` 里已无调用方，但**已构建的 dist 里仍有调用**
@@ -28628,15 +29826,39 @@ async function dispatchMethod(method: string, payload: unknown): Promise<unknown
     case 'session.teamV2Trial':
       return { enabled: false }
 
-    /* ★1126：画像 / 项目记忆的读写 —— 记忆星系左栏点「画像」时用（两份 md，不走 SQLite） */
+    /* ★1208：用户画像读写 —— 记忆星系左栏点「画像」时用（一份 md，不走 SQLite）。
+       项目记忆 MEMORY.md 已整块删除（老板 1208 拍板）：项目知识走 NIS-notes.md，项目环境与铁律走 AGENT.md。 */
     case 'memory.profile.get': {
-      return { user: readProfile('user'), agent: readProfile('agent') }
+      return { user: readProfile() }
     }
     case 'memory.profile.set': {
-      const kind = String(p?.kind || 'user') === 'agent' ? 'agent' : 'user'
-      const r = writeProfile(kind, String(p?.content ?? ''))
+      const r = writeProfile(String(p?.content ?? ''))
       if (!r.ok) throw new Error(r.error || '写入失败')
-      return { ok: true, chars: r.chars, limit: r.limit, doc: readProfile(kind) }
+      return { ok: true, chars: r.chars, limit: r.limit, doc: readProfile() }
+    }
+
+    /* ★1208（老板拍板·扩展工具）：读写「扩展工具」里 CLI 类的登记表。
+       写操作会改 ext-tools.json 的 mtime ⇒ configFingerprint 变化 ⇒ 下一条消息自动重建 agent
+       ⇒ 新加的工具对已开的会话立即生效（不需要重启后端）。 */
+    case 'ext.list': {
+      /* ★1208：带上**后端算好的工具名**（toolNameOf）—— 前端拿它做 name→中文名映射，
+         绝不让前端自己拼（招牌铁律：后端是唯一源，前端不推断）。 */
+      return { tools: listExtTools().map(t => ({ ...t, toolName: toolNameOf(t) })) }
+    }
+    case 'ext.add': {
+      const r = addExtTool(p || {})
+      if (!r.ok) throw new Error(r.error || '添加失败')
+      return { ok: true, tool: r.tool }
+    }
+    case 'ext.remove': {
+      const r = removeExtTool(String(p?.id || ''))
+      if (!r.ok) throw new Error(r.error || '删除失败')
+      return { ok: true }
+    }
+    case 'ext.toggle': {
+      const r = toggleExtTool(String(p?.id || ''), p?.enabled !== false)
+      if (!r.ok) throw new Error(r.error || '操作失败')
+      return { ok: true }
     }
 
     case 'session.create': {   /* ★老板裁定（V1 完全拆除）：**有团队就必然是 V2**。
@@ -30575,11 +31797,36 @@ async function dispatchMethod(method: string, payload: unknown): Promise<unknown
         // 0912 反馈：插嘴词 + 冷却时间（秒）
         interjectKeywords: Array.isArray(p?.interjectKeywords) ? (p.interjectKeywords as any) : undefined,
         interjectCooldownSec: typeof p?.interjectCooldownSec === 'number' ? p.interjectCooldownSec : undefined,
+        // 群成员认知条数（★1209）：界面上可调，空/非法值不写（保持原值）
+        rosterLimit: typeof p?.rosterLimit === 'number' ? Math.max(0, Math.min(80, Math.floor(p.rosterLimit))) : undefined,
+        // ★1209 主人：传空串 = 清掉（表示没有主人）；不传 = 保持原值
+        ownerPeer: typeof p?.ownerPeer === 'string' ? p.ownerPeer.trim().slice(0, 80) : undefined,
       })
       if (!next) throw new Error('bot not found: ' + key)
       if (cid === 'qq') void syncQqBotsFromConfig().catch(() => {})
       if (cid === 'wechat') reconnectChannel('wechat')
       return { ok: true, channel: getChannelRedacted(cid) }
+    }
+
+    /* ★1209 主人：把「某个人」设成这台机器人的主人。
+       不传 peerId = 用它最近聊过的私聊对象（界面上一键设，不用手抄 openid）。 */
+    case 'channel.owner.claim': {
+      const cid = String(p?.channel || '')
+      const key = String(p?.key || '')
+      if (!cid || !key) throw new Error('channel & key required')
+      let owner = String(p?.peerId || '').trim()
+      if (!owner) {
+        const cand = [...sessions.values() as any]
+          .filter((s: any) => s?.origin === cid && String(s?.originBot || '') === key
+            && String(s?.originKind || 'c2c') === 'c2c' && s?.originPeer)
+          .sort((a: any, b: any) => (b.updatedAt || 0) - (a.updatedAt || 0))
+        owner = String(cand[0]?.originPeer || '')
+      }
+      if (!owner) throw new Error('没找到私聊对象：先在 QQ 私聊里跟它说一句话，再点这个按钮')
+      const next = updateBot(cid, key, { ownerPeer: owner } as any)
+      if (!next) throw new Error('bot not found: ' + key)
+      console.log(`[owner] ${cid}/${String(key).slice(0, 12)} 的主人设为 ${owner.slice(0, 8)}`)
+      return { ok: true, ownerPeer: owner, channel: getChannelRedacted(cid) }
     }
 
     case 'channel.bot.remove': {
@@ -31449,7 +32696,7 @@ const allowed = [
         void _cancelRt   // 中断轮无收尾正文可回推，仅按 FIFO 消费目标防错位
         /* ★1014b：本轮若开过 QQ 流 → 必须收流（发终帧），否则 QQ 侧那条消息永远停在"生成中" */
         qqStreamAbort(sessionId, '本轮被停止')
-        consumeTurnShots(sessionId)
+        // ★1209：截图清单机制已删（改为从正文取），这里不再需要消费
       } catch { /* 收尾失败不拦停止 */ }
       /* ★0927 N1（核心修复）：**用户主动停止时的队列处置**。
          旧病：cancel 里 agents.delete ⇒ agent_end 被订阅守卫丢弃 ⇒ 队列唯一触发点失效
@@ -31470,16 +32717,16 @@ const allowed = [
       // 只前进不后退（多窗口乱序调用不会把已读时间拉回去，也就不会重新冒出未读）
       if (!(Number(s.lastReadAt) >= at)) {
         s.lastReadAt = at
-        /* ★1119c（真 bug）：`_summary.unread` 是 `session.list` 的**唯一来源**（见 23066），
-           markRead 不同步它 ⇒ 前端刷新后拿到旧未读数，角标/rail 图标「明明读过了又绿回来」。
-           口径：lastReadAt 已推进到 at（默认 now），此刻之前的所有 AI 回复都算已读 ⇒ 0；
-           正文未驻留时无法逐条重算，但结论一致（最后一条消息也早于 now）。 */
-        ;(s as any)._summary.unread = 0
+        /* ★1209：已读推进是存量的另一个写点（推送仍只走 pushUnread）。
+           这里**不重算** `unreadCountOf` —— lastReadAt 已推进到 at，此刻之前的回复都算已读 ⇒ 0 是权威结论；
+           正文没驻留时重算反而会触发一次读盘。 */
+        ;(s as any).unread = 0
+        pushUnread(sessionId, 0)
         /* ★L9-c-part2：metaOnly —— lastReadAt 只进 meta.json，与正文无关；
            不带这个标记的话 flushOne 会对大会话做一次全量对账（replay+逐条sha1）然后发现没东西可写。 */
         schedulePersist(sessionId, { metaOnly: true })
       }
-      return { ok: true, lastReadAt: s.lastReadAt, unread: unreadCountOf(s) }
+      return { ok: true, lastReadAt: s.lastReadAt, unread: Number((s as any).unread) || 0 }
     }
 
     /* ★1013（反馈）：侧栏底部**红条**的显式消除 —— "点进这条会话就消失"，与未读同感。
@@ -34565,6 +35812,13 @@ const allowed = [
     }
 
     // ── 内置浏览器（0905 七批按会话隔离：sessionId=前端对话窗口 id，每会话独立实例/标签/登录态） ──
+    /* ★1208h：「默认首页」由前端推过来（真源就是前端设置，后端只做缓存）。
+       引擎靠它认出"停在首页的那张空闲标签" —— AI 打开网页时复用它，不再多开一张默认首页标签。 */
+    case 'browser.setHome': {
+      const u = String(p?.home || '').trim()
+      browserEngine.setDefaultHomeUrl(u)
+      return { ok: true, home: u }
+    }
     case 'browser.start': {
       const inst = browserEngine.getBrowserInstance(p?.sessionId ? String(p.sessionId) : undefined)
       await inst.start({ mode: (p?.mode as 'headed' | 'headless') || undefined, home: p?.home ? String(p.home) : undefined })
@@ -35461,6 +36715,15 @@ setSubAgentsIdleHook((sid) => {
  * 插嘴走**正常回复链路**（resolveChannelSession + runPromptCore），用该群会话的模型/人格；
  * 结果通过 QQ 群消息发出（窗口内被动回复，不占主动额度）。
  */
+/**
+ * ★1209（老板实测：喊关键词触发了一次，下一句接着问它就不说话了）
+ * **点名后的「对话延续」窗口**：被点名（命中关键词 / 被叫名字）之后这么长时间内，
+ * 这个群默认"还在跟我说话" —— 后续消息即使没关键词、没 @ 也接。
+ * 否则每次搭话都得重新喊一遍关键词，像点播不像聊天。
+ */
+const INTERJECT_FOLLOWUP_MS = 3 * 60 * 1000
+const interjectFollowUp = new Map<string, number>()
+
 async function maybeInterjectInGroup(botId: string, ev: any, speakerLabel: string): Promise<void> {
   const groupId = String(ev?.target || '')
   if (!groupId) return
@@ -35489,17 +36752,54 @@ async function maybeInterjectInGroup(botId: string, ev: any, speakerLabel: strin
   const myName = String((bot as any)?.nickname || '').trim()
   const myNameHit = !!myName && text.includes(myName)
   const summonOther = !!otherHit && /(说话|说两?句|出来|在吗|在不在|上线|冒泡|吱声|回(个)?话|来一下|过来|叫|喊)|呢[？?]?$/.test(text)
-  if (summonOther && !hitWord && !myNameHit) {
+  /**
+   * ★1209：**对话延续窗口** —— 被点名过就记一笔，之后一段时间内这个群算"在跟我说话"。
+   * 记在「命中关键词 / 被叫名字」这一刻，所以喊完一次之后的追问都能接上。
+   */
+  const _followKey = `qq:${groupId}:${botId}`
+  const _nowTs = Date.now()
+  if (hitWord || myNameHit) interjectFollowUp.set(_followKey, _nowTs + INTERJECT_FOLLOWUP_MS)
+  const inFollowUp = (interjectFollowUp.get(_followKey) || 0) > _nowTs
+  if (summonOther && !hitWord && !myNameHit && !inFollowUp) {
     console.log(`[interject] 群 ${groupId.slice(0, 8)} 跳过：消息在喊别的机器人（命中「${otherHit}」）`)
     return
   }
-  // 0914：'keyword'（仅插嘴词触发）—— 没命中插嘴词一律不接（其他 scope 命中词照样直接过，上面的 !hitWord 判断不变）
-  if (scope === 'keyword' && !hitWord) return
-  if (!hitWord && scope === 'question' && !looksLikeQuestion(text)) return
+  // 0914：'keyword'（仅插嘴词触发）—— 没命中插嘴词一律不接；**对话延续窗口内例外**
+  if (scope === 'keyword' && !hitWord && !inFollowUp) return
+  if (!hitWord && !inFollowUp && scope === 'question' && !looksLikeQuestion(text)) return
   // ③ 节流（冷却时间可配：0 = 不设冷却，仍受每小时上限约束）
-  const perHour = typeof bot.interjectPerHour === 'number' ? bot.interjectPerHour : 3
-  const cooldownSec = typeof bot.interjectCooldownSec === 'number' ? Math.max(0, bot.interjectCooldownSec) : 480
-  const gate = canInterject('qq', groupId, cooldownSec * 1000, perHour)
+  const basePerHour = typeof bot.interjectPerHour === 'number' ? bot.interjectPerHour : 3
+  const baseCooldownSec = typeof bot.interjectCooldownSec === 'number' ? Math.max(0, bot.interjectCooldownSec) : 480
+  /**
+   * ★1209 心情影响「爱不爱搭腔」：心情好更愿意冒泡，低落时更安静。
+   * 只在该机器人**自己的配置**上做偏移，不改配置本身（配置是基线，心情是当下）。
+   * ⚠️ 用户配的 0 = 「不限」/「不设冷却」，这两个语义保持不动（否则等于偷偷给它收紧）。
+   */
+  const moodNow = (() => { try { return getMoodState('qq', botId).mood } catch { return 70 } })()
+  let perHour = basePerHour
+  let cooldownSec = baseCooldownSec
+  if (moodNow >= 80) {
+    if (basePerHour > 0) perHour = basePerHour + 2
+    if (baseCooldownSec > 0) cooldownSec = Math.max(60, Math.round(baseCooldownSec * 0.6))
+  } else if (moodNow <= 40) {
+    if (basePerHour > 0) perHour = Math.max(1, basePerHour - 2)
+    if (baseCooldownSec > 0) cooldownSec = Math.round(baseCooldownSec * 2)
+  } else if (moodNow <= 60) {
+    if (basePerHour > 0) perHour = Math.max(1, basePerHour - 1)
+    if (baseCooldownSec > 0) cooldownSec = Math.round(baseCooldownSec * 1.3)
+  }
+  if (perHour !== basePerHour || cooldownSec !== baseCooldownSec) {
+    console.log(`[interject] 群 ${groupId.slice(0, 8)} 心情 ${moodNow} → 频次 ${basePerHour}→${perHour}/h、冷却 ${baseCooldownSec}→${cooldownSec}s`)
+  }
+  /**
+   * ★1209（老板实测：喊完它回了一句，4 秒后追问"你是不是个吊毛"被静默拦掉）
+   * **被点名 / 对话延续窗口内 = 正在跟它说话，不该走"主动插嘴的冷却期"**。
+   * 冷却只管"没人叫它时自己凑上来搭腔"；对话中的追问必须立刻回，否则像没长耳朵。
+   */
+  const _addressed = !!hitWord || myNameHit || inFollowUp
+  const gate = _addressed
+    ? canInterject('qq', groupId, 0, perHour)
+    : canInterject('qq', groupId, cooldownSec * 1000, perHour)
   if (!gate.ok) {
     console.log(`[interject] 群 ${groupId.slice(0, 8)} 跳过：${gate.reason}`)
     return
@@ -35561,23 +36861,44 @@ async function maybeInterjectInGroup(botId: string, ev: any, speakerLabel: strin
     ...(ijAttachments.length ? { attachments: ijAttachments } : {}),
   })
   // 出站 @ 同群聊口径：剥掉误留的 `<@id>` 字面量（插嘴不走 deliverToChannel，这里单独过一道；不自动补 @）
-  const out = toMentionText(extractFinalAssistantText(sid).trim(), undefined)
-  if (!out || /^（跳过）$|^\(跳过\)$/.test(out)) {
+  /**
+   * ★1209（老板实测：群里让它发自拍，回来的是 `MEDIA:D:\...jpg` 一串路径）
+   * 插嘴这条路径原来**只发文本、不解析媒体指令** —— 正常回复那条路会剥 MEDIA 行，
+   * 这里漏了。现在统一走 deliverToChannel + deliverMediaToChannel：
+   * MEDIA 行剥掉、真图发出去、表情标记也一起处理。
+   */
+  const ijRaw = extractFinalAssistantText(sid).trim()
+  if (!ijRaw || /^（跳过）$|^\(跳过\)$/.test(ijRaw)) {
     console.log(`[interject] 群 ${groupId.slice(0, 8)} AI 判定无需接话，跳过`)
     return
   }
+  const { text: ijText, media: ijMedia } = extractMediaDirectives(ijRaw)
+  const ijTarget: ChannelDeliverTarget = {
+    channel: 'qq',
+    botId,
+    peerId: groupId,
+    messageId: String(ev.messageId || ''),
+    kind: 'group',
+    senderName: speakerLabel,
+  }
+  if (!ijText.trim() && !ijMedia.length) {
+    console.log(`[interject] 群 ${groupId.slice(0, 8)} 剥完标记后没内容，跳过`)
+    return
+  }
   // 被动回复（用这条消息的 id，窗口内不占主动额度）
-  await sendQqMessage(botId, { kind: 'group', target: groupId, messageId: String(ev.messageId || '') }, out)
-    .then(() => { markInterject('qq', groupId) })
-    .catch(async (e: any) => {
-      console.warn(`[interject] 群发失败，尝试主动消息: ${String(e?.message || e).slice(0, 120)}`)
-      try {
-        await sendQqMessage(botId, { kind: 'group', target: groupId, messageId: '' }, out)
-        markInterject('qq', groupId)
-      } catch (e2: any) {
-        console.warn(`[interject] 群发彻底失败: ${String(e2?.message || e2).slice(0, 120)}`)
+  const _markIfVoluntary = () => { if (!_addressed) markInterject('qq', groupId) }
+  try {
+    if (ijText.trim()) await deliverToChannel(ijTarget, ijText.trim())
+    for (const m of ijMedia) {
+      try { await deliverMediaToChannel(ijTarget, m) } catch (e: any) {
+        console.warn(`[interject] 媒体发送失败（${m.name}）：${String(e?.message || e).slice(0, 120)}`)
+        await deliverToChannel({ ...ijTarget, messageId: '' }, `（附件「${m.name}」没发出去）`).catch(() => { /* ignore */ })
       }
-    })
+    }
+    _markIfVoluntary()
+  } catch (e: any) {
+    console.warn(`[interject] 群发失败：${String(e?.message || e).slice(0, 140)}`)
+  }
 }
 
 /** 消息像不像提问（插嘴默认只接这类；纯灌水不接） */
@@ -36464,6 +37785,25 @@ function migrateLegacyMemoryDb(target: string): void {
   // if (!_injectedMemoryDir) migrateLegacyMemoryDb(process.env.NIS_MEMORY_DIR)
 // 0917：把「环境安装目录」透给记忆桥 —— 它会优先用这里的 memory-venv（设置→软件环境→记忆检索模型 装的）
 process.env.NIS_ENV_DIR = envInstallDir()
+/* ★1210：外部 CLI 的入口目录前置进 PATH —— 让 AI 用 run_command 直接敲命令名，不必写绝对路径。
+ *  落点口径见技能 niusdream-install：`<DATA_ROOT>/ext-tools/bin`（由安装脚本创建并放入口，
+ *  见 skills/niusdream-install/scripts/install-cli.mjs）。
+ *  为什么**前置**而不是追加：这是用户自己装进来的工具，同名时应优先命中自己的，而不是被系统里的旧版本盖住。
+ *  目录不存在也无害（Windows 会忽略不存在的 PATH 项），只有真装了工具才会出现这个目录 —— 这里不建目录，
+ *  建目录是安装脚本的职责，后端不替它兜。
+ *  ⚠️ 一处改动覆盖全部执行路径：AI 的 run_command 是 execFile 且**不指定 env**（见下方 NIS_BACKEND_PID 注释），
+ *     后台任务、ext 工具执行同样继承本进程 env ⇒ 改一次全部生效。 */
+{
+  const extBin = path.join(DATA_ROOT, 'ext-tools', 'bin')
+  const parts = String(process.env.PATH || '').split(path.delimiter)
+  const already = parts.some((p) => !!p && path.resolve(p) === path.resolve(extBin))
+  if (!already) {
+    process.env.PATH = parts.filter((p) => !!p).length ? extBin + path.delimiter + parts.filter((p) => !!p).join(path.delimiter) : extBin
+    console.log(`[ext-tools] 外部 CLI 入口目录已前置进 PATH：${extBin}`)
+  } else {
+    console.log(`[ext-tools] 外部 CLI 入口目录已在 PATH 中：${extBin}`)
+  }
+}
 /* ★ 0924：把自己标进环境变量 —— 让「由本后端拉起的子进程」能认出「我的宿主后端就是 8766 上的那一个」。
  *   AI 的 run_command 都是 execFile 且**不指定 env**（默认继承），
  *   所以从后端树里跑出来的脚本一定能读到它。用途见 _stop_backend.mjs / _restart_backend.mjs

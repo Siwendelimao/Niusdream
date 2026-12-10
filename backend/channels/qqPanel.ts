@@ -21,7 +21,8 @@
  */
 
 /** QQ 开放平台接口基址（与 qqBot.ts 的 API_BASE 一致；这里独立定义，避免互相 import） */
-const API_BASE = 'https://api.sgroup.qq.com'
+// ★1209：官方 2026-08-10 统一为 api.bot.qq.com（旧域名 api.sgroup.qq.com 实测仍通，可回退）
+const API_BASE = 'https://api.bot.qq.com'
 const TOKEN_URL = 'https://bots.qq.com/app/getAppAccessToken'
 
 /** 面板元素：官方限制 name ≤ 14 字、desc ≤ 30 字、type 仅 command | link */

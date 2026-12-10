@@ -28,6 +28,8 @@ interface QqButton {
     permission: { type: number; specify_user_ids: string[] }
     /** ★ 点击后平台回传的 data —— 我们这里直接放命令文本，如 '/new' */
     data: string
+    /** ★1209 同组互斥：组内有一个被点过，其余按钮变灰不可点（仅 type=1 有效） */
+    group_id?: string
   }
 }
 
@@ -47,17 +49,32 @@ export interface ButtonScene {
   targetTitle?: string
 }
 
-/** 一个按钮怎么长：label 显示（≤10 字符，官方限制）、data 是点击后回传的命令 */
-function btn(label: string, cmd: string, id: string, style = 1): QqButton {
-  return {
+/**
+ * 一个按钮怎么长：label 显示（≤10 字符，官方限制）、data 是点击后回传的命令。
+ * ★1209 新增两项官方能力：
+ *   · `group_id`：**同组互斥** —— 组里有一个被点了，其余按钮变灰不可点（仅 type=1 有效）。
+ *     只用在"三选一"场景（审批：允许一次/都允许/拒绝），**命令类按钮不加** ——
+ *     否则点「当前状态」会把「停止」一起变灰，反而更难点。
+ *   · `visited_label`：点过之后按钮上的字（如「已允许」），比原地不变更清楚。
+ */
+function btn(
+  label: string,
+  cmd: string,
+  id: string,
+  style = 1,
+  opts: { groupId?: string; visitedLabel?: string } = {},
+): QqButton {
+  const b: QqButton = {
     id,
-    render_data: { label, visited_label: label, style },
+    render_data: { label, visited_label: opts.visitedLabel || label, style },
     action: {
       type: 1,                                        // 1=回调按钮：data 传后台，平台推 INTERACTION_CREATE
       permission: { type: 2, specify_user_ids: [] },  // 2=所有人
       data: cmd,
     },
   }
+  if (opts.groupId) b.action.group_id = opts.groupId
+  return b
 }
 
 /** 按钮文字上限（官方：label ≤10 字符） */
@@ -94,9 +111,11 @@ export function buildApprovalKeyboard(): QqKeyboard {
     content: {
       rows: [{
         buttons: [
-          btn('允许一次', '允许', 'ap_yes', 1),
-          btn('都允许', '都允许', 'ap_always', 4),
-          btn('拒绝', '拒绝', 'ap_no', 3),
+          /* ★1209：三个按钮同组互斥 + 点过变字 —— 决策只能做一次，点完其它两个自动变灰，
+             避免用户连点导致「先允许又拒绝」这种自相矛盾的两次决策。 */
+          btn('允许一次', '允许', 'ap_yes', 1, { groupId: 'ap', visitedLabel: '已允许' }),
+          btn('都允许', '都允许', 'ap_always', 4, { groupId: 'ap', visitedLabel: '已允许' }),
+          btn('拒绝', '拒绝', 'ap_no', 3, { groupId: 'ap', visitedLabel: '已拒绝' }),
         ],
       }],
     },
@@ -213,6 +232,14 @@ export function selfCheck(): { pass: number; fail: number; detail: string[] } {
   ok(ikb.every(b => (b.render_data.label || '').length <= 10), '按钮文字都 ≤10 字符（官方限制）')
   ok(ikb[1].render_data.label.endsWith('…'), '超长标题被截断成 …')
   ok(ik.content.rows.length === 2 && ik.content.rows[0].buttons.length === 2, '每行 2 个（3 条 → 2 行）')
+
+  /* ★1209 审批按钮：同组互斥 + 点过变字（官方 group_id / visited_label） */
+  const ap = buildApprovalKeyboard().content.rows[0].buttons
+  ok(ap.length === 3, '审批键盘 3 个按钮')
+  ok(ap.every(b => b.action.group_id === 'ap'), '审批三按钮同组（点一个其余变灰，防重复决策）')
+  ok(ap.every(b => b.action.type === 1), '审批按钮仍是回调型（点了立即执行，不是填输入框）')
+  ok(ap.some(b => b.render_data.visited_label === '已允许'), '点过之后文字会变（visited_label）')
+  ok(ap.every(b => b.render_data.label.length <= LABEL_MAX), '审批按钮文字 ≤10 字符')
 
   return { pass, fail, detail: out }
 }

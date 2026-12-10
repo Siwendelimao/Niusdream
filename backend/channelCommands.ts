@@ -54,6 +54,15 @@ const COMMANDS: CommandSpec[] = [
   { name: '回复通知', params: '[序号] 内容', desc: '就某条定时任务通知追问（默认最近一条；/回复通知2 内容 指定第 2 条）', aliases: ['replynotice', 'rn'] },
   { name: 'status', params: '', desc: '查看当前对话状态（模型/上下文/运行中）', aliases: ['当前状态', '状态'] },
   { name: 'stop', params: '', desc: '停止当前正在执行的回复', aliases: ['cancel', '停止'] },
+  /* ★1209 群管理（需机器人是群管理员；不是管理员时平台会明确报错） */
+  { name: '入群申请', params: '', desc: '列出待审的入群申请（序号 + 昵称 + 验证消息）', aliases: ['joinreq', '入群审批', '申请列表'] },
+  { name: '通过', params: '<序号>', desc: '批准第 N 条入群申请（序号见 /入群申请）', aliases: ['approve', '批准'] },
+  { name: '拒绝', params: '<序号> [理由]', desc: '拒绝第 N 条入群申请（可带理由）', aliases: ['decline', '驳回'] },
+  { name: '撤回', params: '[序号]', desc: '撤回我最近发的一条消息（1=最近，最多看 5 条）', aliases: ['recall', 'revoke', '撤消息'] },
+  /* ★1209 主人：用码确认（码在 PC 端接入页显示，跟 PC 接管码同一套） */
+  { name: '主人', params: '<6位码>', desc: '私聊发 /主人 <码> = 把这台机器人认成你的（码在接入页「主人」那行）', aliases: ['我是主人', 'owner'] },
+  { name: '自动审批', params: '[开|跑]', desc: '入群自动审批：直接发看列表，/自动审批 开 给本群建，/自动审批 跑 立刻扫描放行', aliases: ['autoreview', '自动入群'] },
+  { name: '放行', params: '<QQ号...>', desc: '把 QQ 号加进本群的自动审批白名单（多个用空格分隔）', aliases: ['whitelist', '白名单'] },
   { name: 'help', params: '', desc: '显示本帮助', aliases: ['?', 'h', '帮助'] },
 ]
 

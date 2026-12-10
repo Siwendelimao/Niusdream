@@ -121,6 +121,10 @@ export const TOOL_CATALOG: ToolRegistryEntry[] = [
 export function buildToolRegistry(opts: {
   mcpTools: Array<{ name: string; label: string; description: string; server: string }>
   customTools: Array<{ name: string; label: string; description: string }>
+  /** ★1208（老板实测"AI 查不到扩展工具"）：**扩展工具必须进注册表** ——
+   *  这个函数是 `list_tools` / agentPreset.tools / 前端工具页三处的**唯一数据出口**，
+   *  漏掉它 ⇒ AI 用 list_tools 查不到自己有哪些扩展工具（虽然工具本身已挂载能用）。 */
+  extTools?: Array<{ name: string; label: string; description: string }>
 }): ToolRegistryEntry[] {
   const builtin: ToolRegistryEntry[] = TOOL_CATALOG.map(t => ({ ...t, source: 'builtin' as const }))
   const mcp: ToolRegistryEntry[] = opts.mcpTools.map(t => ({
@@ -145,7 +149,18 @@ export function buildToolRegistry(opts: {
     source: 'custom' as const,
     risky: true, // 自定义工具每次执行必弹权限卡（既有行为）
   }))
-  return [...builtin, ...mcp, ...custom]
+  /* ★1208：扩展工具（命令行等）—— 与 MCP 同组思路，归到「扩展工具」，风险同自定义工具（执行外部程序必弹卡）。 */
+  const ext: ToolRegistryEntry[] = (opts.extTools || []).map(t => ({
+    name: t.name,
+    label: t.label || t.name,
+    description: t.description,
+    group: '扩展工具',
+    variant: 'search',
+    tab: 'system' as const,
+    source: 'mcp' as const,
+    risky: true,
+  }))
+  return [...builtin, ...mcp, ...ext, ...custom]
 }
 
 

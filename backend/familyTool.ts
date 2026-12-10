@@ -36,9 +36,15 @@ export function buildFamilyTool(opts: {
   const { name, label, group, variant, tab, description, members, risky, fullMemberDescriptions = true } = opts
   const byAction = new Map<string, FamilyMember>()
   const props: any = {
-    action: Type.String({
+    /* ★1208（老板实测"AI 空参数调用 → 干报错重试好几次，不止一个窗口"）：
+       **action 不在 schema 里强制必填**，改成 Optional。
+       原因：schema 必填 ⇒ pi 在 execute 之前就硬拒（"must have required properties action"），
+       AI 只看到"缺 action"这种机器话，**不知道可选值是什么**，只能原样重试 —— 这就是反复报错的根。
+       改成 Optional 后能进到 execute，下面已有的人话错误会列出「可用：search / store / …」，
+       AI 照着补一次就过。校验一点没丢（缺了照样拦），只是把错误从"硬拒绝"换成"能照做的提示"。 */
+    action: Type.Optional(Type.String({
       description: '要干哪个活：' + members.map(m => `${m.action}=${m.summary}`).join('；'),
-    }),
+    })),
   }
   for (const m of members) {
     if (byAction.has(m.action)) throw new Error(`familyTool: action 重复 ${m.action}`)
@@ -67,6 +73,14 @@ export function buildFamilyTool(opts: {
     parameters: Type.Object(props, { description: '家族工具：action 选活，其余字段按所选 action 给（该 action 用不到的字段别给）' }),
     async execute(callId: string, params: any) {
       const action = String((params as any)?.action || '').trim()
+      /* ★1208：**缺失**和**写错**分开说 —— 前者教它补什么，后者教它可选哪些。
+         （schema 那层已经不强拦了，这里是唯一的门，所以文案必须能直接照做。） */
+      if (!action) {
+        return {
+          content: [{ type: 'text', text: `【缺参数】${name} 是家族工具，必须给 action。可选：\n` + [...byAction.entries()].map(([a, x]) => `· ${a}（${x.summary}）`).join('\n') + `\n请带上 action 再调用一次。` }],
+          details: { ok: false, missingAction: true },
+        }
+      }
       const m = byAction.get(action)
       if (!m) {
         return {

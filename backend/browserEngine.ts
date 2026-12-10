@@ -191,12 +191,26 @@ export function allInstances(): BrowserInstance[] {
   return Array.from(instances.values())
 }
 
+/* ★1208h：**全局默认首页**（就是用户设置里那一项）。
+   背景（老板实测"AI 打开内置浏览器会带一个默认首页的标签"）：默认首页只活在前端设置里，
+   引擎侧 this.homeUrl 只有 start({home}) 才被赋值 —— 而 AI 调 start() 从不带 home，
+   于是引擎永远不知道首页是什么 ⇒ resolveAiNavigateTarget 认不出"停在首页的那张空闲标签"
+   ⇒ 每次都新开一张 ⇒ 用户看到「默认首页 + 目标页」两张。
+   现在由前端在改设置 / 打开面板时推一句 `browser.setHome` 过来；引擎只缓存，真源仍是前端设置。 */
+let defaultHomeUrl = ''
+export function setDefaultHomeUrl(u: string): void { defaultHomeUrl = String(u || '').trim() }
+
 export class BrowserInstance {
   readonly key: string
   private context: BrowserContext | null = null
   private tabs: TabEntry[] = []
   private activeTabId = ''
   private homeUrl = ''   // 默认首页（start 时由前端传设置默认页；关到最后一个 tab 自动回此页）
+  /* ★1208g（老板拍板方案 A）：attachShell 里"确保视图存在"时**我们自己刚建出来**的那张页。
+     AI 导航必须优先复用它 —— 原来引擎只认 this.homeUrl 判断空闲首页，而 AI 调 start() 不带 home
+     时这里是空字符串 ⇒ 刚建的主页永远认不出来 ⇒ 再新开一张 ⇒ 用户看到"一个主页 + 一个目标页"。
+     只记 created=true 的（用户已有的页绝不占用），用一次就清。 */
+  private pendingHomeTabId = ''
   /** ★1011k：实际生效的代理（launch 参数）。变化时必须重启实例才生效，start 里据此判断 */
   private appliedProxy = ''
   private starting: Promise<void> | null = null
@@ -450,7 +464,7 @@ export class BrowserInstance {
       // isHome：默认首页标签（AI 口径里"打开的第 N 个网站"不该把它数进去）；去尾斜杠归一化比较
       const norm = (x: string) => x.replace(/\/+$/, '')
       return {
-        id: t.id, url, title, active: t.id === this.activeTabId, isHome: !!this.homeUrl && norm(url) === norm(this.homeUrl),
+        id: t.id, url, title, active: t.id === this.activeTabId, isHome: !!this.getHomeUrl() && norm(url.split('#nis=')[0]) === norm(this.getHomeUrl()),
         origin: t.origin,
         ...(t.ownerTaskId ? { ownerTaskId: t.ownerTaskId } : {}),
         ...(t.parentTabId ? { parentTabId: t.parentTabId } : {}),
@@ -458,7 +472,14 @@ export class BrowserInstance {
     })
   }
 
-  getHomeUrl(): string { return this.homeUrl }
+  getHomeUrl(): string { return this.homeUrl || defaultHomeUrl }
+
+  /** ★1208g：取走"待用首页"的 tabId（一次性）。取不到返回空串。 */
+  takePendingHomeTab(): string {
+    const id = this.pendingHomeTabId
+    this.pendingHomeTabId = ''
+    return id
+  }
   /** ★1132：当前被观看的那一页（页级退场判据；空 = 没有具体在看哪页） */
   getWatchedTabId(): string { return this.watchedTabId }
 
@@ -524,7 +545,12 @@ export class BrowserInstance {
     if (!claimed) {
       /* 该会话还没有在屏 view（面板没打开）：尽力请壳建一个；
          壳不支持（404）就走到下面的明确报错——"后台 offscreen 宿主"是 C2-6 的活，本轮不做静默兜底。 */
-      try { await shellEnsureView(this.key, this.homeUrl || '', this.profileDir) } catch { /* ignore */ }
+      try {
+        const ensured = await shellEnsureView(this.key, this.homeUrl || '', this.profileDir)
+        /* ★1208g（老板拍板方案 A）：这一张是**我们刚建出来的**（created=true）⇒ 记成"待用首页"，
+           AI 导航时优先复用它，不再另开一张。created=false 说明是用户已有的页，绝不占用。 */
+        if (ensured?.created && ensured.tabId) this.pendingHomeTabId = String(ensured.tabId)
+      } catch { /* ignore */ }
       /* C2-a3 联调实测：壳刚 /rebuild 出来的 view，webContents 要 ~200~800ms 才出现在 CDP 目标列表、
          preload 的 __NIS_MARK 还要再等一下。原来只重试一次 ⇒ 会误报"视图未就绪"。退避重试到 3s。 */
       const claimDeadline = Date.now() + 3000
@@ -905,7 +931,13 @@ export class BrowserInstance {
          （语义仍是"在这台浏览器里打开这个 url"，只是不多一个 tab；多标签能力属 C2-2）。
          opts.requireNew=true 的调用方（例如把本地 html 渲染成截图）需要独占页面，这里必须明确失败——
          绝不许去劫持用户正在看的那一页。 */
-      const target = (url || '').trim() || (this.homeUrl && this.homeUrl !== 'about:blank' ? this.homeUrl : '')
+      /* ★1208（老板实测"AI 打开网页又弹默认首页了"）：
+         **AI 建的页不许回落到 homeUrl**。`homeUrl` 是"用户点新建标签时打开哪"的偏好，
+         不是"AI 干活时先加载什么"。原来这里无条件回落 ⇒ AI 一导航先闪一下用户设的首页。
+         `requireNew`（本地文件渲染截图）同理：那是独占的临时页，更不该借用用户首页。 */
+      const isAiSide = opts?.origin === 'ai' || opts?.requireNew === true
+      const fallbackHome = !isAiSide && this.homeUrl && this.homeUrl !== 'about:blank' ? this.homeUrl : ''
+      const target = (url || '').trim() || fallbackHome
       try {
         const r = await shellNewTab(this.key, target, this.profileDir, 15000, opts?.background === true)
         await this.refreshShellTabs()

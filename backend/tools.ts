@@ -27,6 +27,8 @@ import { BRAND_NAME } from './brand.ts'
 import { bgStartVideo } from './backgroundTasks.ts'
 import { acquireFileWrite, fileLockDenyMessage } from './fileLocks.ts'
 import { DATA_ROOT } from './paths.ts'
+/* ★1208（老板拍板·扩展工具）：命令行类工具的存储与命名 */
+import { listExtTools, toolNameOf } from './extTools.ts'
 /* ★1126：生图工具（配置在 mediaTools、适配器在 imageGen） */
 import { resolveMediaTarget, type ResolvedMediaTarget } from './mediaTools.ts'
 import { generateImage, editImage } from './imageGen.ts'
@@ -929,7 +931,7 @@ function shellHintForModel(): string {
 
 /** ★ 0922e：进程监控用的来源信息（哪条会话、哪个工具拉起的） */
 interface RunMeta { tool?: string; conversationId?: string; projectId?: string }
-function runCommand(cwd: string, command: string, timeoutMs: number, meta?: RunMeta, shellOverride?: 'cmd' | 'powershell' | 'pwsh' | 'auto', signal?: AbortSignal): Promise<{ stdout: string; stderr: string; code: number | null; shell: string }> {
+export function runCommand(cwd: string, command: string, timeoutMs: number, meta?: RunMeta, shellOverride?: 'cmd' | 'powershell' | 'pwsh' | 'auto', signal?: AbortSignal): Promise<{ stdout: string; stderr: string; code: number | null; shell: string }> {
   return new Promise((resolve, reject) => {
     // 换行归一（CR 会被 cmd 当普通字符吞进参数——"mkdir backend\rofiles" 实锤）
     const isWin = process.platform === 'win32'
@@ -1538,8 +1540,110 @@ import { applyExecutionModes } from './toolExecMode.ts'
 export { applyExecutionModes, createToolGate, SEQUENTIAL_TOOL_NAMES } from './toolExecMode.ts'
 
 export function buildSessionTools(cwd: string, actor: string = DEFAULT_ACTOR, sessionId?: string, lockCtx?: FileLockCtx, grepOpts?: GrepOpts, writeGuard?: WritePathGuard): AgentTool<any>[] {
-  const list: AgentTool<any>[] = [buildReadTool(cwd), buildGrepTool(cwd, grepOpts), buildWriteTool(cwd, actor, sessionId, lockCtx, writeGuard), buildEditTool(cwd, actor, sessionId, lockCtx, writeGuard), buildCmdTool(cwd, actor, sessionId), ...buildBgTools(cwd, sessionId)]
+  const list: AgentTool<any>[] = [buildReadTool(cwd), buildGrepTool(cwd, grepOpts), buildWriteTool(cwd, actor, sessionId, lockCtx, writeGuard), buildEditTool(cwd, actor, sessionId, lockCtx, writeGuard), buildCmdTool(cwd, actor, sessionId), ...buildBgTools(cwd, sessionId), ...buildExtTools(cwd, sessionId)]
   return applyExecutionModes(list)
+}
+
+/** ★1208（老板拍板·扩展工具四类执行器）—— 每个启用的扩展工具生成一个可调用工具。
+ *
+ *  为什么 CLI 复用 `runCommand` 而不是自己 spawn：那是 run_command 的同一个执行器
+ *  （同一套 shell 自动解析 / 超时树杀 / 进程登记）。自己另造 = 中文引号、超时孙进程全要重踩。
+ *
+ *  四类执行动作不同，但结构同构：
+ *   · cli      → runCommand（本机命令）
+ *   · http     → fetch（任意 REST，AI 传的参数替换 {args}）
+ *   · platform → 同 http（平台操作本质就是调接口，真接口有了换 URL 即可）
+ *   · data     → node:sqlite 只读查询（语句里的 {args} 由 AI 传参替换）
+ *
+ *  安全性：全部和 run_command 同级（能碰外部世界），审批由 assessRisk 统一判（ext_ 前缀一律 high）。 */
+function buildExtTools(cwd: string, sessionId?: string): AgentTool<any>[] {
+  const items = listExtTools().filter(t => t.enabled)
+  return items.map(t => {
+    const name = toolNameOf(t)
+    const kind = String(t.kind || 'cli')
+    const baseDesc = t.description + (t.argsHint ? `\n参数：${t.argsHint}` : '')
+    const tail = kind === 'cli' ? `\n（来自「扩展工具 → 命令行工具」，底层命令：${String(t.command || '')}）`
+      : kind === 'http' ? `\n（来自「扩展工具 → HTTP 接口」，${String(t.method || 'GET')} ${String(t.url || '')}）`
+      : kind === 'platform' ? `\n（来自「扩展工具 → 平台操作」，${String(t.method || 'GET')} ${String(t.url || '')}）`
+      : `\n（来自「扩展工具 → 数据连接」，库：${String(t.dbPath || '')}）`
+    return {
+      name,
+      label: t.label,
+      description: baseDesc + tail,
+      parameters: Type.Object({
+        args: Type.Optional(Type.String({ description: t.argsHint || (kind === 'cli' ? '追加到命令后面的参数（不传就按默认执行）' : '传给本次调用的参数（替换地址/语句里的 {args}，不传就用原样）') })),
+      }),
+      async execute(_callId: string, params: any) {
+        const extra = String(params?.args || '').trim()
+        const timeout = t.timeoutMs || 60000
+        const fail = (msg: string) => ({
+          content: [{ type: 'text' as const, text: `【执行失败】${msg.slice(0, 400)}` }],
+          details: { ok: false, extTool: t.id, extLabel: t.label },
+        })
+
+        if (kind === 'cli') {
+          const base = String(t.command || '')
+          const full = extra ? `${base} ${extra}` : base
+          try {
+            const r = await runCommand(cwd, full, timeout, { tool: name, conversationId: sessionId })
+            const out = [r.stdout, r.stderr].filter((s: string) => s && s.trim()).join('\n')
+            const text = out.length > 8000 ? '…（输出过长，只留末尾）\n' + out.slice(-8000) : out
+            return {
+              content: [{
+                type: 'text' as const,
+                text: `退出码：${r.code === null ? '（超时/被杀）' : r.code}\n命令：${full}\n${text ? '输出：\n' + text : '（无输出）'}`,
+              }],
+              details: { ok: r.code === 0, code: r.code, shell: r.shell, extTool: t.id, extLabel: t.label },
+            }
+          } catch (e: any) { return fail(String(e?.message || e)) }
+        }
+
+        if (kind === 'http' || kind === 'platform') {
+          const tpl = String(t.url || '')
+          /* ★1208（实测踩坑）：用 encodeURI 而不是 encodeURIComponent ——
+             后者会把路径里的 `/` 编成 `%2F`，`https://api.github.com/repos/{args}` 传
+             `owner/repo` 直接变 404（实测就是这样挂的）。encodeURI 保留 `/ : ? &`，
+             仍会编码空格与中文，路径参数和 query 参数都够用。 */
+          const url = tpl.replace(/\{args\}/g, extra ? encodeURI(extra) : '')
+          try {
+            const res = await fetch(url, {
+              method: t.method === 'POST' ? 'POST' : 'GET',
+              headers: { 'user-agent': 'NiusDream-ExtTool/1.0' },
+              signal: AbortSignal.timeout(timeout),
+            })
+            const raw = await res.text()
+            const text = raw.length > 8000 ? '…（响应过长，只留末尾）\n' + raw.slice(-8000) : raw
+            return {
+              content: [{ type: 'text' as const, text: `状态码：${res.status}\n地址：${url}\n响应：\n${text || '（空响应）'}` }],
+              details: { ok: res.ok, code: res.status, extTool: t.id, extLabel: t.label },
+            }
+          } catch (e: any) { return fail(String(e?.message || e)) }
+        }
+
+        if (kind === 'data') {
+          const dbPath = String(t.dbPath || '')
+          const sqlTpl = String(t.sql || '')
+          const sql = sqlTpl.replace(/\{args\}/g, extra)
+          if (!/^\s*select\b/i.test(sql)) return fail('只允许 SELECT 查询（数据连接是只读的）')
+          try {
+            const { DatabaseSync } = await import('node:sqlite')
+            const db = new DatabaseSync(dbPath, { readOnly: true } as any)
+            try {
+              const rows = db.prepare(sql).all() as any[]
+              const json = JSON.stringify(rows, null, 2)
+              const text = json.length > 8000 ? '…（结果过长，只留前 8000 字）\n' + json.slice(0, 8000) : json
+              return {
+                content: [{ type: 'text' as const, text: `查询：${sql}\n共 ${rows.length} 行\n${text}` }],
+                details: { ok: true, rows: rows.length, extTool: t.id, extLabel: t.label },
+              }
+            } finally { try { db.close() } catch { /* ignore */ } }
+          } catch (e: any) { return fail(String(e?.message || e)) }
+        }
+
+        return fail('未知的扩展工具类型：' + kind)
+      },
+    }
+  })
 }
 
 /* ★ 0929 刀②：低频能力包按需加载器（喊一声才加载）—— 工具始终挂载（能力不减），

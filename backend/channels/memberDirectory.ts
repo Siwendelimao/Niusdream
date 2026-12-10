@@ -158,6 +158,8 @@ export function toMentionText(text: string, senderName?: string): string {
   const out = String(text || '')
     .replace(/<@!?[A-Za-z0-9_=-]{4,}>/g, '') // 剥残留的 id 字面量
     .replace(/[ \t]{2,}/g, ' ')
+    // ★1209（真机实测「@Lemon @Lemon 在…」）：同一个名字被连续 @ 两次 → 只留一个（模型学样写重）
+    .replace(/@(\S{1,24})\s+@\1/g, '@$1')
     .trim()
   if (!out) return senderName ? `@${senderName}` : ''
   // 已有 @某人（纯文本）就不补，避免重复

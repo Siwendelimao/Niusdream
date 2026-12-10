@@ -1,39 +1,43 @@
 /**
- * memoryProfile.ts —— 用户画像 / 项目记忆（两个 Markdown 文件）
+ * memoryProfile.ts —— 用户画像（USER.md，只有这一份）
  *
- * 为什么单独成文件，不放 SQLite 记忆库：
- *   画像要"每轮注入、长期不变、不被批量清理误伤"。Hermes（NousResearch/hermes-agent，官方文档实测）就是
- *   两份文件 + 硬字符上限 + 会话启动冻结快照 —— 它的 USER.md 1375 字符 / MEMORY.md 2200 字符。
- *   我们照这套，只加两件它没有的：① ## 分组（老板要的"喜欢/讨厌/说话风格"）② 与记忆库条目的关联（后续阶段）。
+ * 【★1208 老板拍板：项目记忆（MEMORY.md）整块删除，不再有第二份】
+ *   项目级的长期知识早就有承载：工作区根的 NIS-notes.md（project_note 维护，实测 21 天 874 次调用，
+ *   比 memory 工具还活跃）。原来又多一份 MEMORY.md（≤2200 字）装「环境 + 铁律」，后果是
+ *   **不同项目的事实挤同一份文件** —— 实测：DominoVow 的卡号格式/印厂包路径混进 NIS 对话的注入块，
+ *   占掉 47% 上限，跟当前话题毫无关系。
+ *   ⇒ 一个"项目记忆"只能有一个载体：项目纪律进 <工作区>/AGENT.md，项目知识进 NIS-notes.md。
+ *     这台机器的事实（Node 路径、git 路径）本来就写在各项目 AGENT.md 里，不需要全局再存一遍。
  *
- * 三条硬规矩（抄自 Hermes，别改）：
- *   ① **硬上限，超了就报错，绝不自动压缩** —— 逼 AI 自己合并取舍，这是"不变成垃圾堆"的唯一保障；
- *   ② 内容少而稳 ⇒ 是完美的缓存前缀（写完一直命中，几乎不花钱），所以敢每轮注入；
- *   ③ 写入即时落盘（会话内读的是启动时快照，下一轮生效）。
+ * 【画像的三条硬规矩（抄自 Hermes，别改）】
+ *   ① 硬上限，超了就报错，绝不自动压缩 —— 逼 AI 自己合并取舍，这是"不变成垃圾堆"的唯一保障；
+ *   ② 内容少而稳 ⇒ 完美的缓存前缀（写完一直命中，几乎不花钱），所以敢每轮注入；
+ *   ③ 写入即时落盘（下一轮生效）。
+ *
+ * 【★1208 老板拍板：画像条目必须「能自己看、能自己执行」】
+ *   旧条目写的是叙述（「偏好白话、简洁」），AI 读完**无法自检** —— 多长算简洁？什么叫白话？
+ *   实测代价：21 天里 profile/user 只写了 3 次，而且写完照样堆术语（老板当场点出）。
+ *   ⇒ 分组固定为「说话方式 / 该做的 / 不许做 / 背景」，每条都要写成**能判定的短句**
+ *     （例：不许写「偏好简洁」，要写「默认不超过 15 行」）。
+ *   「背景」只作理解资料，不参与判定。
  */
 import fs from 'node:fs'
 import path from 'node:path'
 import { DATA_ROOT } from './paths.ts'
 
-export type ProfileKind = 'user' | 'agent'
-
-/** user = USER.md（用户画像）、agent = MEMORY.md（项目/环境记忆） */
-const LIMITS: Record<ProfileKind, number> = { user: 1400, agent: 2200 }
-const FILES: Record<ProfileKind, string> = { user: 'USER.md', agent: 'MEMORY.md' }
-const TITLES: Record<ProfileKind, string> = { user: '用户画像', agent: '项目记忆' }
-/** 默认分组（文件不存在时按这个建，AI 也可以自己加新分组） */
-const DEFAULT_SECTIONS: Record<ProfileKind, string[]> = {
-  user: ['说话风格', '喜欢', '讨厌', '协作', '背景'],
-  agent: ['环境', '铁律'],
-}
+/** 硬上限（字符）。★1208：1400 → 600 —— 只留能执行的，叙述性的全清掉。 */
+export const PROFILE_LIMIT = 600
+export const PROFILE_FILE = 'USER.md'
+export const PROFILE_TITLE = '用户画像'
+/** 固定分组：前三组是**可判定**的约束，背景只作理解。AI 不许自建分组（否则又会写成小作文）。 */
+export const DEFAULT_SECTIONS: string[] = ['说话方式', '该做的', '不许做', '背景']
 
 export function profileDir(): string { return path.join(DATA_ROOT, 'memories') }
-export function profilePath(kind: ProfileKind): string { return path.join(profileDir(), FILES[kind]) }
-export function profileLimit(kind: ProfileKind): number { return LIMITS[kind] }
-export function profileTitle(kind: ProfileKind): string { return TITLES[kind] }
+export function profilePath(): string { return path.join(profileDir(), PROFILE_FILE) }
+export function profileLimit(): number { return PROFILE_LIMIT }
+export function profileTitle(): string { return PROFILE_TITLE }
 
 export interface ProfileDoc {
-  kind: ProfileKind
   file: string
   content: string
   chars: number
@@ -46,41 +50,37 @@ function ensureDir(): void {
   try { fs.mkdirSync(profileDir(), { recursive: true }) } catch { /* ignore */ }
 }
 
-function seed(kind: ProfileKind): string {
-  const head = `# ${TITLES[kind]}\n`
-  const body = DEFAULT_SECTIONS[kind].map(s => `## ${s}\n`).join('\n')
-  return head + '\n' + body
+function seed(): string {
+  return `# ${PROFILE_TITLE}\n\n` + DEFAULT_SECTIONS.map(s => `## ${s}\n`).join('\n')
 }
 
-export function readProfile(kind: ProfileKind): ProfileDoc {
-  const p = profilePath(kind)
+export function readProfile(): ProfileDoc {
   let content = ''
-  try { content = fs.readFileSync(p, 'utf8') } catch { content = '' }
-  if (!content.trim()) content = seed(kind)   // 首次读取给骨架（不落盘，等真有内容再写）
+  try { content = fs.readFileSync(profilePath(), 'utf8') } catch { content = '' }
+  if (!content.trim()) content = seed()   // 首次读取给骨架（不落盘，等真有内容再写）
   const chars = content.length
-  return { kind, file: FILES[kind], content, chars, limit: LIMITS[kind], nearFull: chars >= LIMITS[kind] * 0.95 }
+  return { file: PROFILE_FILE, content, chars, limit: PROFILE_LIMIT, nearFull: chars >= PROFILE_LIMIT * 0.95 }
 }
 
 export interface WriteResult { ok: boolean; error?: string; chars?: number; limit?: number }
 
 /** 整体覆盖写。**超限直接报错**（学 Hermes：不自动压缩，逼调用方自己合并）。 */
-export function writeProfile(kind: ProfileKind, content: string): WriteResult {
+export function writeProfile(content: string): WriteResult {
   const body = String(content ?? '')
   const chars = body.length
-  const limit = LIMITS[kind]
-  if (chars > limit) {
+  if (chars > PROFILE_LIMIT) {
     return {
       ok: false,
-      chars, limit,
-      error: `超过上限（${chars}/${limit} 字符）。记忆**不会自动压缩**：请先合并或删掉旧条目腾地方，再写这一条。`
-        + `\n（当前内容可用 profile_read 查看；删/合并用 profile_patch 或 profile_remove。）`,
+      chars, limit: PROFILE_LIMIT,
+      error: `超过上限（${chars}/${PROFILE_LIMIT} 字符）。画像**不会自动压缩**：请先合并或删掉旧条目腾地方，再写这一条。`
+        + `\n（当前内容用 memory(action="profile", mode="read") 查看；删/合并用 mode="patch" / mode="remove"。）`,
     }
   }
   ensureDir()
-  try { fs.writeFileSync(profilePath(kind), body, 'utf8') } catch (e: any) {
+  try { fs.writeFileSync(profilePath(), body, 'utf8') } catch (e: any) {
     return { ok: false, error: '写盘失败：' + String(e?.message || e) }
   }
-  return { ok: true, chars, limit }
+  return { ok: true, chars, limit: PROFILE_LIMIT }
 }
 
 /** 解析成 [{heading, items}]：只认 `## xxx` 与紧跟的 `- item` */
@@ -96,8 +96,8 @@ export function parseSections(content: string): Array<{ heading: string; items: 
 }
 
 /** 序列化回 Markdown（保持分组顺序） */
-export function serializeSections(kind: ProfileKind, sections: Array<{ heading: string; items: string[] }>): string {
-  const parts: string[] = [`# ${TITLES[kind]}`, '']
+export function serializeSections(sections: Array<{ heading: string; items: string[] }>): string {
+  const parts: string[] = [`# ${PROFILE_TITLE}`, '']
   for (const s of sections) {
     parts.push(`## ${s.heading}`)
     for (const it of s.items) parts.push(`- ${it}`)
@@ -109,11 +109,11 @@ export function serializeSections(kind: ProfileKind, sections: Array<{ heading: 
 export interface EntryResult extends WriteResult { section?: string; action?: string }
 
 /** 往某个分组追加一条（分组不存在则新建）。超限返回 ok:false + 提示合并。 */
-export function addEntry(kind: ProfileKind, section: string, text: string): EntryResult {
-  const sec = String(section || '').trim() || DEFAULT_SECTIONS[kind][0]
+export function addEntry(section: string, text: string): EntryResult {
+  const sec = String(section || '').trim() || DEFAULT_SECTIONS[0]
   const item = String(text || '').trim()
   if (!item) return { ok: false, error: '内容不能为空' }
-  const doc = readProfile(kind)
+  const doc = readProfile()
   const sections = parseSections(doc.content)
   if (!sections.some(s => s.heading === sec)) sections.push({ heading: sec, items: [] })
   const target = sections.find(s => s.heading === sec)!
@@ -125,17 +125,16 @@ export function addEntry(kind: ProfileKind, section: string, text: string): Entr
     return { ok: true, action: 'noop-duplicate', section: sec, chars: doc.chars, limit: doc.limit }
   }
   target.items.push(item)
-  const next = serializeSections(kind, sections)
-  const r = writeProfile(kind, next)
+  const r = writeProfile(serializeSections(sections))
   return { ...r, section: sec, action: 'added' }
 }
 
 /** 按"包含匹配"替换条目文字（old 命中就整条换成 text）。 */
-export function patchEntry(kind: ProfileKind, oldText: string, newText: string): EntryResult {
+export function patchEntry(oldText: string, newText: string): EntryResult {
   const oldS = String(oldText || '').trim()
   const newS = String(newText || '').trim()
   if (!oldS || !newS) return { ok: false, error: 'oldText 与 newText 都不能为空' }
-  const doc = readProfile(kind)
+  const doc = readProfile()
   const sections = parseSections(doc.content)
   let hit = 0
   for (const s of sections) {
@@ -145,15 +144,15 @@ export function patchEntry(kind: ProfileKind, oldText: string, newText: string):
     })
   }
   if (!hit) return { ok: false, error: `没有找到包含「${oldS}」的条目` }
-  const r = writeProfile(kind, serializeSections(kind, sections))
+  const r = writeProfile(serializeSections(sections))
   return { ...r, action: `patched:${hit}` }
 }
 
-/** 按"包含匹配"删除条目。 */
-export function removeEntry(kind: ProfileKind, matchText: string): EntryResult {
+/** 删掉包含 matchText 的条目（包含匹配）。 */
+export function removeEntry(matchText: string): EntryResult {
   const m = String(matchText || '').trim()
   if (!m) return { ok: false, error: 'matchText 不能为空' }
-  const doc = readProfile(kind)
+  const doc = readProfile()
   const sections = parseSections(doc.content)
   let hit = 0
   for (const s of sections) {
@@ -161,15 +160,11 @@ export function removeEntry(kind: ProfileKind, matchText: string): EntryResult {
     s.items = kept
   }
   if (!hit) return { ok: false, error: `没有找到包含「${m}」的条目` }
-  const r = writeProfile(kind, serializeSections(kind, sections))
+  const r = writeProfile(serializeSections(sections))
   return { ...r, action: `removed:${hit}` }
 }
 
-/** ★1126 关联：从画像/项目记忆文本里抽出 `→ mem_xxx` 形式的引用。
- *  为什么这么做（老板要的"用户喜欢做开发 → 关联禁止兜底"）：
- *  画像条目旁边挂上铁律的 id，注入时 Server 侧把它展开成摘要 —— 于是 AI 看到的不只是
- *  "他技术底子硬"，而是"他技术底子硬，对应铁律：禁止兜底"。指出了关联，不只是并列。
- *  语法故意宽松：`→ mem_xxx` / `-> mem_xxx` / `=> mem_xxx` 都认。 */
+/** 从画像文本里抽出 `→ mem_xxx` 形式的引用（画像条目可以挂一条铁律的 id，注入时 Server 侧展开成摘要）。 */
 export function parseProfileLinks(text: string): Array<{ memId: string; raw: string }> {
   const out: Array<{ memId: string; raw: string }> = []
   const re = /(?:→|->|=>)\s*(mem_[0-9a-fA-F]{6,64})/g
@@ -179,24 +174,23 @@ export function parseProfileLinks(text: string): Array<{ memId: string; raw: str
 }
 
 /** 按条展开（对话流「记忆命中」要把画像条目也列出来，老板要能看到） */
-export function profileEntries(kind: ProfileKind): Array<{ id: string; section: string; summary: string }> {
-  const doc = readProfile(kind)
+export function profileEntries(): Array<{ id: string; section: string; summary: string }> {
+  const doc = readProfile()
   const out: Array<{ id: string; section: string; summary: string }> = []
   for (const s of parseSections(doc.content)) {
-    s.items.forEach((it, i) => out.push({ id: `${kind}-${i}-${s.heading}`, section: s.heading, summary: `[${s.heading}] ${it}` }))
+    s.items.forEach((it, i) => out.push({ id: `user-${i}-${s.heading}`, section: s.heading, summary: `[${s.heading}] ${it}` }))
   }
   return out
 }
 
-/** 注入块：分组渲染（空文件返回空串 ⇒ 调用方不注入空块） */
-export function buildProfileBlock(kind: ProfileKind): { block: string; chars: number; sections: number; entries: number } {
-  const doc = readProfile(kind)
+/** 注入块：分组渲染（空文件返回空串 ⇒ 调用方不注入空块）。
+ *  ★1208：块头写清**这是硬约束、发现就写** —— 原来只写"用户明确改口时更新"，实测 21 天只写 3 次。 */
+export function buildProfileBlock(): { block: string; chars: number; sections: number; entries: number } {
+  const doc = readProfile()
   const sections = parseSections(doc.content).filter(s => s.items.length)
   if (!sections.length) return { block: '', chars: 0, sections: 0, entries: 0 }
-  const head = kind === 'user'
-    ? '[用户画像] 长期有效（每轮自动注入；用户明确改口时用 memory 工具更新）'
-    : '[项目记忆] 长期有效的环境与铁律（不要每轮重复陈述，照着做即可）'
-  const lines: string[] = [head]
+  const lines: string[] = ['[用户画像] 每轮注入的硬约束（照做，不是参考）——违反任何一条都算答错；'
+    + '本轮若发现新的说话偏好/禁令，当轮就用 memory(action="profile") 写进来，不许只口头答应']
   let entries = 0
   for (const s of sections) {
     lines.push(`· ${s.heading}：` + s.items.join('；'))

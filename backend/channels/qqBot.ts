@@ -32,8 +32,13 @@ import { DATA_ROOT } from '../paths.ts'
 import { listMembers } from './memberDirectory.ts'
 
 const TOKEN_URL = 'https://bots.qq.com/app/getAppAccessToken'
-/** 正式环境网关；沙箱用 sandbox.api.sgroup.qq.com（当前走正式，沙箱可后续做成开关） */
-const API_BASE = 'https://api.sgroup.qq.com'
+/**
+ * 正式环境接口域名。
+ * ★1209：官方 2026-08-10 起**统一为 api.bot.qq.com**。
+ * 旧域名 api.sgroup.qq.com 实测仍通（返回同样的 401 格式），但文档已换口径、随时可能下线；
+ * 回退只需把这一行改回去。沙箱域名是 sandbox.api.sgroup.qq.com（当前不用沙箱）。
+ */
+const API_BASE = 'https://api.bot.qq.com'
 /** intents：C2C 私信 + 群 @ + 频道 @（1<<25 = 群/私聊事件；见官方 Intents 文档） */
 /**
  * intents：`1<<25` = 群/私聊消息事件；`1<<30` = 原有；**`1<<26` = INTERACTION（交互事件）**。
@@ -334,6 +339,12 @@ async function handlePacket(c: BotConn, pkt: any, token: string) {
       return
     }
 
+    /* ★1209：系统事件先分流（好友增删 / 主动消息开关 / 群通知开关 / 被移出群）—— 以前全被静默丢弃 */
+    if (SYSTEM_EVENTS.has(t)) {
+      handleSystemEvent(c, t, d)
+      return
+    }
+
     if (t === 'C2C_MESSAGE_CREATE') {
       const a = d?.author || {}
       emitMessage(c, {
@@ -378,7 +389,7 @@ async function handlePacket(c: BotConn, pkt: any, token: string) {
         timestamp: Number(d.timestamp) || Date.now(),
         // 发送者：群聊用 member_openid（群内唯一）；老版本字段叫 id，一并兜住
         senderId: String(a.member_openid || a.id || '').trim() || undefined,
-        senderName: String(a.username || '').trim() || undefined,
+        senderName: groupSenderName(a),
         senderRole: String(a.member_role || '').trim() || undefined,
         mentions: atMentions,
         attachments: parseAttachments(d.attachments),
@@ -427,7 +438,7 @@ async function handlePacket(c: BotConn, pkt: any, token: string) {
         content: sanitizeMentionCodes(stripLeadingMentions(fullRaw) || fullRaw, c, String(d?.group_openid || ''), gmMentions),
         timestamp: Number(d.timestamp) || Date.now(),
         senderId: String(a.member_openid || a.id || '').trim() || undefined,
-        senderName: String(a.username || '').trim() || undefined,
+        senderName: groupSenderName(a),
         senderRole: String(a.member_role || '').trim() || undefined,
         mentions: gmMentions,
         attachments: parseAttachments(d.attachments),
@@ -448,6 +459,69 @@ async function handlePacket(c: BotConn, pkt: any, token: string) {
   }
 }
 
+/**
+ * ★1209：**用户/群管理员在 QQ 资料卡上的开关**与好友关系，按 bot+peer 记在内存。
+ * 为什么记：以前这些事件全被静默丢弃 —— 用户问"为什么推不到"时日志里什么都查不到。
+ * 只在内存（进程重启就空），**未知一律当"可以推"**，真被拒时平台的错误原话会照实抛上来。
+ */
+const proactiveState = new Map<string, { allow: boolean; at: number }>()
+function proactiveKey(botId: string, peerId: string): string { return `${botId}:${peerId}` }
+
+/** 主动消息能不能推：true=允许 / false=对方明确关了 / undefined=不知道（照推，交给平台判） */
+function proactiveAllowed(botId: string, peerId: string): boolean | undefined {
+  const hit = proactiveState.get(proactiveKey(botId, String(peerId || '')))
+  return hit ? hit.allow : undefined
+}
+
+/**
+ * 系统事件统一处理（好友 / 主动消息开关 / 群通知开关 / 被移出群）。
+ * 原则：**只记录 + 更新状态**，不主动发言、不消耗任何消息额度。
+ */
+function handleSystemEvent(c: BotConn, t: string, d: any): void {
+  const uid = String(d?.author?.user_openid || d?.openid || d?.op_member_openid || d?.user_openid || '').trim()
+  const gid = String(d?.group_openid || '').trim()
+  const tag = (id: string) => (id ? id.slice(0, 8) : '?')
+  switch (t) {
+    case 'FRIEND_ADD':
+      log(`bot ${c.botId} 用户加了好友（${tag(uid)}）—— 之后可以单聊主动推送`)
+      break
+    case 'FRIEND_DEL':
+      log(`bot ${c.botId} 用户删了好友（${tag(uid)}）—— 之后单聊推不进去了`)
+      break
+    case 'C2C_MSG_RECEIVE':
+      if (uid) proactiveState.set(proactiveKey(c.botId, uid), { allow: true, at: Date.now() })
+      log(`bot ${c.botId} 用户【打开】了主动消息（${tag(uid)}）`)
+      break
+    case 'C2C_MSG_REJECT':
+      if (uid) proactiveState.set(proactiveKey(c.botId, uid), { allow: false, at: Date.now() })
+      log(`bot ${c.botId} 用户【关闭】了主动消息（${tag(uid)}）—— 之后的主动推送会被平台拒`)
+      break
+    case 'GROUP_MSG_RECEIVE':
+      if (gid) proactiveState.set(proactiveKey(c.botId, gid), { allow: true, at: Date.now() })
+      log(`bot ${c.botId} 群通知【打开】（群 ${tag(gid)}）`)
+      break
+    case 'GROUP_MSG_REJECT':
+      if (gid) proactiveState.set(proactiveKey(c.botId, gid), { allow: false, at: Date.now() })
+      log(`bot ${c.botId} 群通知【关闭】（群 ${tag(gid)}）—— 该群主动推送会被平台拒`)
+      break
+    case 'GROUP_DEL_ROBOT':
+      if (gid) proactiveState.delete(proactiveKey(c.botId, gid))
+      log(`bot ${c.botId} 被移出群（群 ${tag(gid)}）—— 该群之后不会再有消息进来`)
+      break
+    default:
+      log(`bot ${c.botId} 未处理的系统事件 ${t}`)
+      break
+  }
+}
+
+/** 需要当"系统事件"处理的类型（都不该进对话链路） */
+const SYSTEM_EVENTS = new Set([
+  'FRIEND_ADD', 'FRIEND_DEL',
+  'C2C_MSG_RECEIVE', 'C2C_MSG_REJECT',
+  'GROUP_MSG_RECEIVE', 'GROUP_MSG_REJECT',
+  'GROUP_DEL_ROBOT',
+])
+
 function sendIdentify(c: BotConn, token: string) {
   c.ws?.send(JSON.stringify({
     op: 2,
@@ -467,6 +541,15 @@ function startHeartbeat(c: BotConn, intervalMs: number) {
     c.seq += 1
     try { c.ws.send(JSON.stringify({ op: 1, d: c.seq })) } catch { /* 发送失败等 close 重连 */ }
   }, Math.max(5000, intervalMs))
+}
+
+/**
+ * ★1209：群昵称优先。
+ * 官方 2026-11-16 起群消息事件带 `member_nickname`（群内昵称）—— 比账号昵称更贴近"群里怎么叫他"，
+ * 拿不到才退回 username（老版本没这个字段）。
+ */
+function groupSenderName(a: any): string | undefined {
+  return String(a?.member_nickname || a?.username || '').trim() || undefined
 }
 
 /**
@@ -948,6 +1031,47 @@ function emitGroupBackground(c: BotConn, ev: QqMessageEvent) {
 
 /* ── 发消息 ─────────────────────────────────────────────── */
 
+/* ── ★1209 己方消息台账：记住最近发出去的消息 id（撤回要用）──────────────
+ * 官方撤回：DELETE /v2/users/{openid}/messages/{msg_id}
+ *           DELETE /v2/groups/{group_openid}/messages/{msg_id}
+ * 只记最近 10 条 / 24 小时（撤回有时限，久了的也撤不了）。
+ */
+const recentSent = new Map<string, Array<{ id: string; at: number; preview: string }>>()
+const SENT_KEEP_MS = 24 * 60 * 60 * 1000
+const SENT_KEEP_N = 10
+
+function sentKey(botId: string, kind: string, target: string): string {
+  return `${botId}:${kind}:${target}`
+}
+
+function rememberSent(botId: string, ev: { kind: string; target: string }, id: string | undefined, preview: string): void {
+  const mid = String(id || '').trim()
+  if (!mid) return
+  const k = sentKey(botId, ev.kind, ev.target)
+  const arr = (recentSent.get(k) || []).filter((x) => Date.now() - x.at < SENT_KEEP_MS)
+  arr.push({ id: mid, at: Date.now(), preview: String(preview || '').slice(0, 40) })
+  recentSent.set(k, arr.slice(-SENT_KEEP_N))
+}
+
+/** 最近发出的消息（新的在前）—— 给 /撤回 用 */
+export function recentSentMessages(botId: string, kind: string, target: string, n = 5): Array<{ id: string; at: number; preview: string }> {
+  const arr = (recentSent.get(sentKey(botId, kind, target)) || []).filter((x) => Date.now() - x.at < SENT_KEEP_MS)
+  return [...arr].reverse().slice(0, Math.max(1, n))
+}
+
+/** 撤回一条己方消息（只能撤自己发的） */
+export async function recallQqMessage(botId: string, kind: 'c2c' | 'group' | 'channel', target: string, messageId: string): Promise<void> {
+  const url = kind === 'c2c'
+    ? `${API_BASE}/v2/users/${encodeURIComponent(target)}/messages/${encodeURIComponent(messageId)}`
+    : kind === 'group'
+      ? `${API_BASE}/v2/groups/${encodeURIComponent(target)}/messages/${encodeURIComponent(messageId)}`
+      : `${API_BASE}/channels/${encodeURIComponent(target)}/messages/${encodeURIComponent(messageId)}`
+  await qqApi(botId, url, undefined, 'recallMessage', 'DELETE')
+  // 撤掉就从台账里去掉，免得反复撤同一条
+  const k = sentKey(botId, kind, target)
+  recentSent.set(k, (recentSent.get(k) || []).filter((x) => x.id !== messageId))
+}
+
 /**
  * 回推消息。QQ 要求：同一 msg_id 下 msg_seq 递增（防重复投递），
  * 且**被动回复必须在窗口内**（私聊 60 分钟 / 群 5 分钟），超窗口需用主动消息（每月 4 条额度）。
@@ -977,7 +1101,19 @@ export async function sendQqMessage(
    */
   if (opts.keyboard) body.keyboard = opts.keyboard
   fillMsgRef(body, botId, ev)
-  await qqApi(botId, messageEndpoint(ev), body, opts.markdown ? 'sendMessage(markdown)' : 'sendMessage')
+  /**
+   * ★1209：**主动消息**（既没 msg_id 也没 event_id）前先看我们知不知道该用户关了开关。
+   * 知道关了就直接给明确原因（省一次必然失败的调用，日志也看得懂"为什么没推出去"）；
+   * 不知道就照推 —— 真被拒时平台的错误原话会照实抛上来。
+   */
+  if (!ev.messageId && !ev.eventId) {
+    if (proactiveAllowed(botId, ev.target) === false) {
+      throw new Error(`对方（${String(ev.target).slice(0, 8)}）在 QQ 里关闭了「允许主动发送」，这条主动消息发不出去`)
+    }
+  }
+  const sent = await qqApi(botId, messageEndpoint(ev), body, opts.markdown ? 'sendMessage(markdown)' : 'sendMessage')
+  // ★1209：记下己方消息 id（/撤回 要用）
+  rememberSent(botId, ev, sent?.id, text)
 }
 
 /* ── 富媒体（图片 / 视频 / 语音 / 文件）─────────────────────
@@ -1019,6 +1155,10 @@ export async function sendQqMedia(
    */
   if (fileType === 4 && opts.fileName) upBody.file_name = String(opts.fileName)
 
+  // ★1209：主动发媒体时同样先看开关（省一次白上传）
+  if (!ev.messageId && !ev.eventId && proactiveAllowed(botId, ev.target) === false) {
+    throw new Error(`对方（${String(ev.target).slice(0, 8)}）在 QQ 里关闭了「允许主动发送」，这个媒体发不出去`)
+  }
   const up = await qqApi(botId, filesEndpoint(ev), upBody, 'uploadMedia')
   // 兼容两种返回层级（官方直接返回 file_info，部分响应包在 data 里）
   const fileInfo = String(up?.file_info || up?.data?.file_info || '')
@@ -1026,7 +1166,9 @@ export async function sendQqMedia(
 
   const body: any = { msg_type: 7, media: { file_info: fileInfo }, content: '' }
   fillMsgRef(body, botId, ev)
-  await qqApi(botId, messageEndpoint(ev), body, 'sendMedia')
+  const sentMedia = await qqApi(botId, messageEndpoint(ev), body, 'sendMedia')
+  // ★1209：媒体消息也记进台账（/撤回 能撤图）
+  rememberSent(botId, ev, sentMedia?.id, `[媒体] ${opts.fileName}`)
 }
 
 /** 消息端点（c2c / group / channel） */
@@ -1102,19 +1244,19 @@ export function reserveQqMsgSeq(botId: string, messageId: string): number {
   return next
 }
 
-/** 统一的 QQ API 调用（自动带 token / appid，返回解析后的 JSON）。★1016：加 method —— 按钮交互应答要 PUT */
-async function qqApi(botId: string, url: string, body: any, label: string, method: 'POST' | 'PUT' = 'POST'): Promise<any> {
+/** 统一的 QQ API 调用（自动带 token / appid，返回解析后的 JSON）。
+ *  ★1016：加 method —— 按钮交互应答要 PUT；★1209 加 GET（入群申请列表，带 query 不带 body）与 DELETE（撤回消息）。 */
+async function qqApi(botId: string, url: string, body: any, label: string, method: 'POST' | 'PUT' | 'GET' | 'DELETE' = 'POST'): Promise<any> {
   const c = conns.get(botId)
   if (!c) throw new Error(`bot ${botId} 未连接`)
   const token = await ensureToken(c)
+  const noBody = method === 'GET' || method === 'DELETE'
   const res = await fetch(url, {
     method,
-    headers: {
-      'content-type': 'application/json',
-      Authorization: `QQBot ${token}`,
-      'X-Union-Appid': c.appId,
-    },
-    body: JSON.stringify(body),
+    headers: noBody
+      ? { Authorization: `QQBot ${token}`, 'X-Union-Appid': c.appId }
+      : { 'content-type': 'application/json', Authorization: `QQBot ${token}`, 'X-Union-Appid': c.appId },
+    body: noBody ? undefined : JSON.stringify(body ?? {}),
   })
   if (!res.ok) {
     const t = await res.text()
@@ -1122,6 +1264,157 @@ async function qqApi(botId: string, url: string, body: any, label: string, metho
   }
   const text = await res.text()
   try { return text ? JSON.parse(text) : {} } catch { return {} }
+}
+
+/* ── ★1209 群管理：入群申请（要求机器人是群管理员）──────────────────────────
+ * 官方：GET  /v2/groups/{group_openid}/join_request_list
+ *       POST /v2/groups/{group_openid}/approval_join_request/{member_openid}
+ * 不是管理员时平台会报错 —— 错误原话照实上抛（不吞），用户才知道是权限问题而不是"没反应"。
+ */
+export interface JoinRequestItem {
+  joinRequestId: string
+  memberOpenid: string
+  username: string
+  applyAt: string
+  applySource: string
+  riskTips: string
+  verifyMessage: string
+  bot: boolean
+}
+
+/** 拉一页入群申请（官方单页最大 50） */
+export async function listGroupJoinRequests(
+  botId: string,
+  groupOpenid: string,
+  cursor = '',
+  limit = 20,
+): Promise<{ list: JoinRequestItem[]; nextCursor: string }> {
+  const qs = new URLSearchParams({ limit: String(Math.min(50, Math.max(1, limit))) })
+  if (cursor) qs.set('cursor', cursor)
+  const j = await qqApi(
+    botId,
+    `${API_BASE}/v2/groups/${encodeURIComponent(groupOpenid)}/join_request_list?${qs.toString()}`,
+    undefined, 'joinRequestList', 'GET',
+  )
+  const raw = Array.isArray(j?.list) ? j.list : []
+  return {
+    list: raw.map((x: any) => ({
+      joinRequestId: String(x?.join_request_id || ''),
+      memberOpenid: String(x?.member_openid || ''),
+      username: String(x?.username || ''),
+      applyAt: String(x?.apply_at || ''),
+      applySource: String(x?.apply_source || ''),
+      riskTips: String(x?.risk_tips || ''),
+      verifyMessage: String(x?.verify_info?.verify_message || ''),
+      bot: !!x?.bot,
+    })),
+    nextCursor: String(j?.next_cursor || ''),
+  }
+}
+
+/** 审一条（approve 通过 / decline 拒绝，拒绝时可带理由、可顺手拉黑） */
+export async function approveGroupJoinRequest(
+  botId: string,
+  groupOpenid: string,
+  memberOpenid: string,
+  joinRequestId: string,
+  op: 'approve' | 'decline',
+  opts: { rejectReason?: string; addToBlacklist?: boolean } = {},
+): Promise<void> {
+  const body: any = { op, join_request_id: joinRequestId }
+  if (op === 'decline') {
+    if (opts.rejectReason) body.reject_reason = opts.rejectReason
+    if (opts.addToBlacklist) body.add_to_member_blacklist = true
+  }
+  await qqApi(
+    botId,
+    `${API_BASE}/v2/groups/${encodeURIComponent(groupOpenid)}/approval_join_request/${encodeURIComponent(memberOpenid)}`,
+    body,
+    op === 'approve' ? 'approveJoinRequest' : 'declineJoinRequest',
+  )
+}
+
+/* ── ★1209 入群自动审批策略（白名单号码自动放行）────────────────────────
+ * 官方：GET    /v2/groups/join_approval_strategy               列表
+ *       POST   /v2/groups/join_approval_strategy               创建（group_openids 或 group_ids 二选一）
+ *       POST   /v2/groups/join_approval_strategy/{id}/whitelist_users  加减白名单（QQ 号码，字符串）
+ *       POST   /v2/groups/join_approval_strategy/{id}/execute          对关联群全量扫描（异步，约 10 分钟）
+ * 白名单里填的是**真实 QQ 号码**（官方明确要字符串，避免 JS 精度问题）。
+ */
+export interface JoinApprovalStrategy {
+  strategyId: string
+  groupOpenids: string[]
+  groupIds: string[]
+  whitelistUserCount: number
+  isEnable: string
+  expireAt: string
+  createdAt: string
+  updatedAt: string
+  remark: string
+}
+
+export async function listJoinApprovalStrategies(
+  botId: string, cursor = '', limit = 20,
+): Promise<{ list: JoinApprovalStrategy[]; nextCursor: string }> {
+  const qs = new URLSearchParams({ limit: String(Math.min(50, Math.max(1, limit))) })
+  if (cursor) qs.set('cursor', cursor)
+  const j = await qqApi(botId, `${API_BASE}/v2/groups/join_approval_strategy?${qs.toString()}`, undefined, 'listApprovalStrategies', 'GET')
+  const raw = Array.isArray(j?.strategies) ? j.strategies : []
+  return {
+    list: raw.map((x: any) => ({
+      strategyId: String(x?.strategy_id || ''),
+      groupOpenids: Array.isArray(x?.group_openids) ? x.group_openids.map(String) : [],
+      groupIds: Array.isArray(x?.group_ids) ? x.group_ids.map(String) : [],
+      whitelistUserCount: Number(x?.whitelist_user_count) || 0,
+      isEnable: String(x?.is_enable || ''),
+      expireAt: String(x?.expire_at || ''),
+      createdAt: String(x?.created_at || ''),
+      updatedAt: String(x?.updated_at || ''),
+      remark: String(x?.remark || ''),
+    })),
+    nextCursor: String(j?.next_cursor || ''),
+  }
+}
+
+/** 创建策略（关联给定群；默认启用，默认一年过期由平台定） */
+export async function createJoinApprovalStrategy(
+  botId: string, groupOpenids: string[], remark = '',
+): Promise<{ strategyId: string; isEnable: string; expireAt: string }> {
+  if (!groupOpenids.length) throw new Error('创建策略至少要关联一个群')
+  if (groupOpenids.length > 100) throw new Error('一个策略最多关联 100 个群')
+  const body: any = { group_openids: groupOpenids, is_enable: 'on' }
+  if (remark) body.remark = String(remark).slice(0, 255)
+  const j = await qqApi(botId, `${API_BASE}/v2/groups/join_approval_strategy`, body, 'createApprovalStrategy')
+  return {
+    strategyId: String(j?.strategy_id || ''),
+    isEnable: String(j?.is_enable || ''),
+    expireAt: String(j?.expire_at || ''),
+  }
+}
+
+/** 加减白名单号码（QQ 号码字符串） */
+export async function changeStrategyWhitelist(
+  botId: string, strategyId: string, op: 'add' | 'del', users: string[],
+): Promise<{ whitelistUserCount: number }> {
+  const list = users.map((u) => String(u).trim()).filter((u) => /^\d{5,12}$/.test(u))
+  if (!list.length) throw new Error('没有合法的 QQ 号码（应为 5~12 位数字）')
+  if (list.length > 10000) throw new Error('单次最多 10000 个号码')
+  const j = await qqApi(
+    botId,
+    `${API_BASE}/v2/groups/join_approval_strategy/${encodeURIComponent(strategyId)}/whitelist_users`,
+    { op, whitelist_users: list },
+    'changeStrategyWhitelist',
+  )
+  return { whitelistUserCount: Number(j?.whitelist_user_count) || 0 }
+}
+
+/** 对策略关联的全部群发起全量扫描（异步，约 10 分钟完成） */
+export async function executeJoinApprovalStrategy(botId: string, strategyId: string): Promise<void> {
+  await qqApi(
+    botId,
+    `${API_BASE}/v2/groups/join_approval_strategy/${encodeURIComponent(strategyId)}/execute`,
+    {}, 'executeApprovalStrategy',
+  )
 }
 
 /**
