@@ -22,6 +22,7 @@
            el.getAttribute('data-shot') || ''
   }
   function loadShot(el) {
+    el.dataset.loaded = '1'
     var host = el.querySelector('.shot__body') || el
     var old = host.querySelector('img')
     if (old) old.remove()
@@ -86,9 +87,22 @@
     }
   }
   function reloadShots() {
-    document.querySelectorAll('[data-shot]').forEach(loadShot)
+    document.querySelectorAll('[data-shot]').forEach(function (el) {
+      /* 没加载过的（还没滚到跟前）先别下，等观察者滚到时按当前主题加载 */
+      if (el.dataset.loaded || !window.__shotIO) loadShot(el)
+    })
   }
-  reloadShots()
+  /* 懒加载：截图/视频滚接近视口才下载（首屏不被几个 MB 的 gif 拖慢） */
+  if ('IntersectionObserver' in window) {
+    window.__shotIO = new IntersectionObserver(function (entries) {
+      entries.forEach(function (en) {
+        if (en.isIntersecting) { loadShot(en.target); window.__shotIO.unobserve(en.target) }
+      })
+    }, { rootMargin: '250px 0px' })
+    document.querySelectorAll('[data-shot]').forEach(function (el) { window.__shotIO.observe(el) })
+  } else {
+    reloadShots()
+  }
 
   /* 主题切换（深色 / 浅色）—— 默认深色，用户手动切过才按他选的记 */
   var themeBtn = document.getElementById('themeToggle')

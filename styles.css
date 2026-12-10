@@ -1361,7 +1361,7 @@ html[data-theme="light"] .mock {
 @media (max-width: 980px) {
   .wrap--split { grid-template-columns: minmax(0, 1fr); }
   .shots { grid-template-columns: minmax(0, 1fr); }
-  .shot--phone { max-width: 300px; margin: 0 auto; }
+  .shot--phone { width: min(240px, 72%); margin: 0 auto; }
   .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 760px) {
